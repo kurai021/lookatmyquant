@@ -46,6 +46,42 @@ def test_qsa_rank_and_attention(ctx):
     assert np.abs(got - want[0,:,0].numpy()).max() < 2e-3 * max(float(np.abs(want).max()), 1e-12)
 
 
+def test_qsa_rank_large_groups_exact(ctx):
+    """Fase J §2.1: G=512 (and non-multiple G=300) ranking must match CPU exactly."""
+    from runtime_cuda.qwen4.attention import select_qsa_groups
+    from runtime_vulkan import VulkanQSARank
+    rank = VulkanQSARank(ctx)
+    rng = np.random.default_rng(123)
+    for G, pos_list in [(512, [2047, 1000, 37]), (300, [1199, 41])]:
+        iq = torch.from_numpy(rng.normal(0, 1, (1, len(pos_list), 4, 32)).astype(np.float32))
+        cmp_t = torch.from_numpy(rng.normal(0, 1, (1, G, 32)).astype(np.float32))
+        pos = torch.tensor(pos_list)
+        got = rank(iq, cmp_t, pos, 2048, 4)
+        want = select_qsa_groups(iq, cmp_t, pos, 2048, 4)
+        assert torch.equal(got, want), f"G={G} rank mismatch"
+
+
+def test_qsa_attention_full_budget(ctx):
+    """Fase J §2.2: all 512 selected groups (2048 tokens) attend, no truncation."""
+    from runtime_cuda.qwen4.attention import quantize_kv, qsa_attention_torch
+    from runtime_vulkan import VulkanQSAAttention
+    attn = VulkanQSAAttention(ctx)
+    rng = np.random.default_rng(321)
+    H, KVH, D, N, gs = 4, 2, 128, 2048, 4
+    q = torch.from_numpy(rng.normal(0, .3, (1, H, 1, D)).astype(np.float32))
+    kf = torch.from_numpy(rng.normal(0, 1, (1, KVH, N, D)).astype(np.float32))
+    vf = torch.from_numpy(rng.normal(0, 1, (1, KVH, N, D)).astype(np.float32))
+    k, ks = quantize_kv(kf, "q8_0"); v, vs = quantize_kv(vf, "q8_0")
+    top = torch.from_numpy(rng.permutation(512).astype(np.int32)).reshape(1, 1, 512)
+    for p in (2047, 2002):
+        pos = torch.tensor([p], dtype=torch.int32)
+        want = qsa_attention_torch(q, k, v, ks, vs, top, pos, D**-0.5, gs, 1)
+        got = attn(q[0, :, 0], k[0].numpy(), v[0].numpy(), ks[0].numpy(), vs[0].numpy(),
+                   top[0, 0].numpy(), p, gs, 2048, 1)
+        err = np.abs(got - want[0, :, 0].numpy()).max()
+        assert err < 2e-3 * max(float(np.abs(want).max()), 1e-12), f"pos={p} err={err}"
+
+
 def test_kv_cache_incremental_writes(ctx):
     from runtime_cuda.qwen4.attention import quantize_kv
     from runtime_vulkan import VulkanKVCache
@@ -218,24 +254,130 @@ def test_vulkan_moe_and_persistent_dense_match_cpu(periodic_dir, ctx):
         bridge.restore()
 
 
-def test_long_context_ring_wrap_matches_cpu(ctx, fixture_dir):
+def test_long_context_growth_matches_cpu(ctx, fixture_dir):
+    # Fase J §9: Qwen4Cache enforces cap>=64, so use cap=64 with 70 positions
+    # to genuinely cross capacity and exercise Vulkan cache growth. (The
+    # host_q8 ring path is CUDA/UVA-only; see ring fallback test below.)
     from runtime_cuda.qwen4.model import Qwen4CUDAModel
     from runtime_vulkan import (VulkanModelBridge, install_attention_bridge,
                                 bind_cache, remove_attention_bridge)
     a = Qwen4CUDAModel(str(fixture_dir), device="cpu", kv_mode="q8_0")
     b = Qwen4CUDAModel(str(fixture_dir), device="cpu", kv_mode="q8_0")
     bridge = VulkanModelBridge(b, ctx, verbose=False, head_vulkan=True)
-    prompt = list(range(40))
+    prompt = list(range(60))
     try:
-        sa, la = _cached_run(a, a.make_cache(max_seq=32), prompt, 6)
-        cb = b.make_cache(max_seq=32)
+        sa, la = _cached_run(a, a.make_cache(max_seq=64), prompt, 10)
+        cb = b.make_cache(max_seq=64)
         bind_cache(cb, ctx)
         install_attention_bridge(ctx)
         try:
-            sb, lb = _cached_run(b, cb, prompt, 6)
+            sb, lb = _cached_run(b, cb, prompt, 10)
         finally:
             remove_attention_bridge()
         assert sa == sb
         assert max(float(np.abs(x - y).max()) for x, y in zip(la, lb)) < 0.2
+    finally:
+        bridge.restore()
+
+
+def test_explicit_kv_positions_mirror_cpu(ctx, fixture_dir):
+    """Fase J §7: explicit (non-contiguous) positions must mirror CPU exactly."""
+    from runtime_cuda.qwen4.model import Qwen4CUDAModel
+    from runtime_vulkan import (VulkanModelBridge, install_attention_bridge,
+                                bind_cache, remove_attention_bridge)
+    model = Qwen4CUDAModel(str(fixture_dir), device="cpu", kv_mode="q8_0")
+    bridge = VulkanModelBridge(model, ctx, verbose=False, head_vulkan=True)
+    try:
+        cache = model.make_cache(max_seq=64)
+        vc = bind_cache(cache, ctx)
+        install_attention_bridge(ctx)
+        try:
+            li = next(iter(cache.k_cache))
+            KVH, D = cache.cfg.num_key_value_heads, cache.cfg.head_dim
+            rng = np.random.default_rng(5)
+            k = torch.from_numpy(rng.normal(0, 1, (1, KVH, 3, D)).astype(np.float32)).to(torch.bfloat16)
+            v = torch.from_numpy(rng.normal(0, 1, (1, KVH, 3, D)).astype(np.float32)).to(torch.bfloat16)
+            cache.write_kv(li, k, v, 0, torch.tensor([5, 9, 13]))
+            got = vc.read_numpy()
+            cpu_codes = cache.k_cache[li].numpy()
+            for p in (5, 9, 13):
+                assert np.array_equal(got[0][li][:, p], cpu_codes[0, :, p].astype(np.int32))
+            k2 = torch.from_numpy(rng.normal(0, 1, (1, KVH, 2, D)).astype(np.float32)).to(torch.bfloat16)
+            v2 = torch.from_numpy(rng.normal(0, 1, (1, KVH, 2, D)).astype(np.float32)).to(torch.bfloat16)
+            cache.write_kv(li, k2, v2, 20, None)
+            got = vc.read_numpy()
+            cpu_codes = cache.k_cache[li].numpy()
+            for p in (20, 21):
+                assert np.array_equal(got[0][li][:, p], cpu_codes[0, :, p].astype(np.int32))
+        finally:
+            remove_attention_bridge()
+    finally:
+        bridge.restore()
+
+
+def test_two_bridges_isolation(ctx, fixture_dir):
+    """Fase J §8: two models/caches interleaved; restoring one keeps the other."""
+    from runtime_cuda.qwen4.model import Qwen4CUDAModel, PackedQwen4Linear
+    from runtime_cuda.qwen4 import attention as cpu_attention
+    from runtime_vulkan import (VulkanModelBridge, install_attention_bridge,
+                                bind_cache, remove_attention_bridge)
+    from runtime_vulkan.integration import _ORIG_LINEAR_CALL
+    from runtime_vulkan.attn_flow import _ORIG_ATTEND
+    refs = [Qwen4CUDAModel(str(fixture_dir), device="cpu", kv_mode="q8_0") for _ in range(2)]
+    devs = [Qwen4CUDAModel(str(fixture_dir), device="cpu", kv_mode="q8_0") for _ in range(2)]
+    bridges = [VulkanModelBridge(d, ctx, verbose=False, head_vulkan=True) for d in devs]
+    caches = [d.make_cache(max_seq=64) for d in devs]
+    for c in caches:
+        bind_cache(c, ctx)
+    install_attention_bridge(ctx)
+    prompt = [3, 17, 42]
+    try:
+        want = [_cached_run(r, r.make_cache(max_seq=64), prompt, 4)[0] for r in refs]
+        seqs = [[], []]
+        s0, _ = _cached_run(devs[0], caches[0], prompt, 2)
+        seqs[0] = list(s0)
+        seqs[1] = _cached_run(devs[1], caches[1], prompt, 4)[0]
+        for _ in range(2):
+            last = seqs[0][-1] if seqs[0] else prompt[-1]
+            with torch.no_grad():
+                out = devs[0].forward(torch.tensor([[last]]), cache=caches[0], use_cuda_graph=False)
+            seqs[0].append(int(out[0, -1].argmax()))
+        assert seqs[0] == want[0] and seqs[1] == want[1]
+        bridges[0].restore()
+        with torch.no_grad():
+            out = devs[1].forward(torch.tensor([[seqs[1][-1]]]), cache=caches[1], use_cuda_graph=False)
+        assert torch.isfinite(out).all()
+    finally:
+        bridges[1].restore()
+        remove_attention_bridge()
+    assert PackedQwen4Linear.__call__ is _ORIG_LINEAR_CALL
+    assert cpu_attention.attend is _ORIG_ATTEND
+
+
+def test_attend_ring_falls_back_to_cpu(ctx, fixture_dir):
+    """Fase J §9: ring configurations delegate to the CPU reference."""
+    from runtime_cuda.qwen4.model import Qwen4CUDAModel
+    from runtime_cuda.qwen4 import attention as cpu_attention
+    from runtime_vulkan import (VulkanModelBridge, install_attention_bridge,
+                                bind_cache, remove_attention_bridge)
+    model = Qwen4CUDAModel(str(fixture_dir), device="cpu", kv_mode="q8_0")
+    bridge = VulkanModelBridge(model, ctx, verbose=False, head_vulkan=True)
+    try:
+        cache = model.make_cache(max_seq=64)
+        bind_cache(cache, ctx)
+        install_attention_bridge(ctx)
+        try:
+            li = next(iter(cache.k_cache))
+            cfg = cache.cfg
+            q = torch.zeros(1, cfg.num_attention_heads, 1, cfg.head_dim)
+            iq = torch.zeros(1, 1, cfg.indexer_n_heads, cfg.indexer_head_dim)
+            cmp_t = torch.zeros(1, 2, cfg.indexer_head_dim)
+            buffers = cache._kv_buffers(li)
+            with pytest.raises(TypeError):
+                cpu_attention.attend(q, iq, cmp_t, buffers, torch.tensor([0]), 2048, 4, 1, None,
+                                     end=1, dynamic=False, sparse=True, ring=object(),
+                                     ring_min_pos=None)
+        finally:
+            remove_attention_bridge()
     finally:
         bridge.restore()

@@ -31,6 +31,8 @@ class VulkanKVCache:
         # Allocating them inside write() exhausted the 4096-set pool after ~83 steps.
         self._sets = {}
         self._staging_tokens = max(64, capacity)
+        self._write_rec = None
+        self._write_rec_used = False
 
     def grow(self, new_N: int):
         if new_N <= self.N:
@@ -91,16 +93,25 @@ class VulkanKVCache:
             # Longer prefill than anticipated: recreate sets with a larger staging buffer.
             self._staging_tokens = T
             self._sets.clear()
-        # one dispatch per KV head (new tensor is [KVH,T,D] after transpose)
+        # Fase J §4: all heads' K+V writes in ONE submission (was 2 submits/head).
+        if self._write_rec is None:
+            self._write_rec = ctx.create_recorder()
+        if self._write_rec_used:
+            self._write_rec.reset()
+        self._write_rec_used = True
+        rec = self._write_rec
+        rec.begin()
         for h in range(KVH):
             kbuf, vbuf, pbuf, gbuf, kset, vset = self._resources(layer, h, D)
             params = np.array([T, self.N, D, KVH, layer, h, 0, 0], np.uint32)
-            ctx.write_buffer(kbuf, np.ascontiguousarray(k[0, h]).tobytes())
-            ctx.write_buffer(vbuf, np.ascontiguousarray(v[0, h]).tobytes())
-            ctx.write_buffer(pbuf, pos.tobytes())
-            ctx.write_buffer(gbuf, params.tobytes())
-            ctx.dispatch(self.pipeline, kset, T, D // 32, 1)
-            ctx.dispatch(self.pipeline, vset, T, D // 32, 1)
+            ctx.write_buffer(kbuf, np.ascontiguousarray(k[0, h]))
+            ctx.write_buffer(vbuf, np.ascontiguousarray(v[0, h]))
+            ctx.write_buffer(pbuf, pos)
+            ctx.write_buffer(gbuf, params)
+            rec.dispatch(self.pipeline, kset, T, D // 32, 1)
+            rec.dispatch(self.pipeline, vset, T, D // 32, 1)
+        rec.end()
+        rec.submit(wait=True)
 
     def read_buffers(self):
         return self.k_codes, self.v_codes, self.k_scales, self.v_scales

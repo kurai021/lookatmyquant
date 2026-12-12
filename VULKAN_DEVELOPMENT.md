@@ -21,6 +21,7 @@
 | H — throughput GEMV | Split-K (LM+trellis) con heurística por forma, batching de experts por capa (1 submission GU + 1 DN), stages fusionados y rotaciones densas en GPU: **0.65 tok/s** sostenido (100 tokens, texto coherente; primera divergencia BF16 vs Fase F en el token 56, sin degradación). **Objetivo 1 tok/s aún NO alcanzado (~1.5×).** |
 | I — layout + overhead CPU | Layout de códigos transpuesto/coalescido en densos/head persistentes y experts GU: **0.757 tok/s** sostenido (100 tokens, primeros 40 IDs idénticos). Desglose CPU medido; rotaciones DN en GPU y fetch frío paralelo probados y revertidos (empeoraban el sostenido). **Objetivo 1 tok/s aún NO alcanzado (~1.3×).** |
 | J — exhaustivo de restantes | P1 shared-memory `x`: negativo (eliminado). P2 copias frías: neutro en sostenido (bench aislado −6% en miss; codec compartido revertido por seguridad, copia local Vulkan conservada). P3 GDN persistente sin readback: neutro (0.721 vs 0.712–0.757 CPU). Final consolidado: **0.675 tok/s** en la corrida de cierre (banda entre corridas 0.68–0.76 según temperatura). Sin mejora demostrable sobre Fase I. |
+| Auditoría integrada (post-J) | Correctitud QSA sin truncado (bitset SSBO + softmax online), atención residente sin readback de KV, writes KV agrupados, lifecycle de command buffers corregido, caché de pipelines y stats, posiciones explícitas, aislamiento multi-bridge, test de crecimiento real: **0.931 tok/s mediana (×3)** frente a 0.781 del baseline pre-auditoría (+19%, sin solape de rangos). IDs 100/100 idénticos al baseline. |
 
 **Cobertura Vulkan actual (checkpoint real):** linears densos (412) ✅, LM head ✅ (persistente por bucket), experts routed ✅ con `moe_vulkan=True` (hot+cold, formatos `rtr*`), QSA ranking ✅, sparse attention ✅, KV cache q8_0 ✅. **Siguen en CPU por defecto:** recurrencia GDN (la variante Vulkan medida fue más lenta: 7.5 s/paso), router/top-k, PLE, embedding streaming, normas y el resto del control del modelo. Flags nuevos (`moe_vulkan`, `persistent_dense`) están **desactivados por defecto**; el packing LM verdadero y las correcciones de persistencia sí están siempre activos (sin cambio numérico).
 
@@ -33,7 +34,8 @@
 | Vulkan Fase G (`+moe_vulkan+persistent_dense`) | 3.02 | 0.331 | 40 tokens sostenidos |
 | Vulkan Fase H (`+split-K+batch experts`) | 1.54 | 0.650 | 100 tokens sostenidos |
 | Vulkan Fase I (`+layout transpuesto`) | 1.32 | 0.757 | 100 tokens sostenidos |
-| Vulkan Fase J (consolidado final) | 1.48 | **0.675** | 100 tokens; banda J: 0.68–0.76 según temperatura |
+| Vulkan Fase J (consolidado final) | 1.48 | 0.675 | 100 tokens; banda J: 0.68–0.76 según temperatura |
+| Vulkan auditoría integrada (mediana ×3) | 1.074 | **0.931** | 100 tokens; baseline pre-auditoría mediana 1.280 s (0.781 tok/s) |
 
 Perfil de un paso tras Fase G (3.28 s): MoE total 2.02 s (routed 1.74), GEMV Vulkan 2.05 s (solapado; ~1,042 llamadas, cómputo del shader fila-por-hilo en Borealis), GDN CPU 0.30 s, atención 0.31 s, head 0.07 s. Las lecturas cold de experts no son el cuello (0.14–0.29 s).
 
@@ -379,6 +381,40 @@ Integración quirúrgica: densos persistentes y buckets del head transpuestos (t
 
 **Consolidación final:** mejor implementación conocida = Fase I (transpuesto) + copia local Vulkan de P2 + step GDN persistente (flag off). Eliminado el código abandonado de P1 (`*_ts`). Suite: **32 passed (incl. test de concurrencia cold), 1 skipped, 6 subtests**. Benchmark final mismo prompt/config: **100 tokens, 1.481 s/token = 0.675 tok/s** (148.1 s de generación; banda de corridas J: 0.675–0.757 según temperatura tras cargas sostenidas repetidas). Mejora sobre la línea base Fase I: **ninguna demostrable** (las tres palancas agotadas: negativa/neutra/neutra). Texto final íntegro y correcto (`17 × 23 = 391` con desglose y cierre `</think>`).
 
+### Auditoría integrada post-Fase J — correctitud, lifecycle y atención residente
+
+Rama `vulkan-runtime-audit` desde `0b5aa0f`. Baseline pre-cambios (×3, mismo prompt/config): 1280.0 / 1225.3 / 1305.0 ms → **mediana 1280 ms = 0.781 tok/s** (NAND 41.9→45.9 °C). Sin capa de validación KHRONOS en el host (solo `MESA_device_select`); lifecycle verificado por stress de reutilización ×10k.
+
+**Bugs silenciosos confirmados y reparados:**
+1. **Ranking QSA:** `bool used[256]` indexado por `g < G` con G hasta 512+ → acceso fuera de bounds. Ahora bitset SSBO por query (`used[q·W + g/32]`), mismo algoritmo y desempate exacto por bits FP32. Test: IDs exactos vs CPU con G=512 y G=300.
+2. **Atención QSA:** arrays `tokens[520]`/`scores[520]` con tope `nt < 512` truncaban el presupuesto (512 grupos = 2048 tokens) en silencio. Ahora softmax online por streaming (sin arrays acotados; `acc[256]` con validación host `D ≤ 256`), replicando la máscara CPU por grupo válido + cola. Test: presupuesto completo (512 grupos, 2048 tokens, pos 2047 y 2002 con cola) vs `qsa_attention_torch` dentro de 2e-3 rel.
+3. **Posiciones KV:** el bridge ignoraba `pos` explícito y usaba `arange(start_pos,…)`. Ahora espeja las posiciones exactas (y crece la caché si `max(pos)+1` lo exige). Test con posiciones no contiguas [5,9,13] vs caché CPU.
+4. **Command pool:** creado con `flags=0` pero se usaba `vkResetCommandBuffer` (exige `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT`). Flag corregido, reset explícito tras `end` en `dispatch()`/`begin_record()`, lock único `RLock` para queue/pools, contadores en `ctx.stats()`.
+5. **Readback de mappings grandes:** `read_buffer` no recordaba mappings >1 MiB y el segundo `vkMapMemory` fallaba (descubierto en prefill largo T=256). Ahora se recuerda el puntero, igual que en `write_buffer`.
+
+**Arquitectura KV/atención (§3–§4):** `VulkanQSAEngine` residente por caché: rank y atención consumen los buffers persistentes de `VulkanKVCache` con offset por capa en params; ranking→barrera→atención en **una** submission; scratch grow-only con recreación/binding de descriptor sets solo al crecer o al cambiar los buffers tras `grow()`. `read_numpy()` queda para tests/diagnóstico, fuera del camino normal: por token se eliminan ~22 MB/capa de readback completo ×10 capas y la re-sobada K/V por capa. Writes KV: heads K+V de la capa en una sola submission (antes 2 submits/head con wait). Guardas: `ring`/`host`/`mode_id != 1`/denso más allá del presupuesto → fallback CPU exacto.
+
+**Recursos (§6):** caché de pipelines por contexto `(sha1(shader), bindings, local_size)` — 16 pipelines para todo el proceso en la corrida larga; FWHT solo cuando hay signos (con validación pow2 ≤4096 y rechazo explícito), sin buffers/sets huérfanos. Stats: buffers/descriptor sets/pools/submissions/waits/resets/scratch resizes.
+
+**Aislamiento (§8):** atención resuelta por identidad del tensor K (`_BUF_CACHE`), no por «primer caché registrado»; `restore()` retira solo entradas propias y desinstala patches solo cuando no quedan registries vivos. Test con dos modelos/cachés intercalados + restore parcial.
+
+**Tests (§9):** `test_long_context_ring_wrap…` renombrado a `test_long_context_growth_matches_cpu` (cap 64 real, 70 posiciones, cruza capacidad y ejercita `grow()`); nuevo test de fallback de ring por delegación a CPU. El ring `host_q8` es CUDA/UVA-only: en CPU el bridge delega siempre que `ring is not None`.
+
+**Medición final (misma config):**
+
+| Métrica | Baseline (pre-auditoría) | Auditoría integrada |
+|---|---:|---:|
+| Ordinario 100 tok (mediana ×3) | 0.781 tok/s (1.280 s/tok) | **0.931 tok/s (1.074 s/tok)** |
+| Rango ×3 | 0.766–0.816 tok/s | 0.883–0.931 tok/s |
+| IDs vs baseline | — | 100/100 idénticos (×3) |
+| Contexto largo 1401 tok prefill + decode | no medible correcto (truncaba a 512 tokens) | prefill 1172 s; decode 2.742 s/tok a ~1400 ctx, texto coherente |
+| Readback KV en atención normal | ~22 MB/capa ×10 | **0** |
+| Upload K/V por capa | ~264 KB ×10 | **0** (buffers residentes) |
+| Pipelines creadas (proceso largo) | cientos (1 por instancia) | 16 |
+| Descriptor sets en régimen | allocs por llamada (rank/attn) | 0 por token (solo al crecer) |
+
+Temperatura: baseline NAND 41.9→45.9 °C; finales 44.9→46.9 °C (más caliente y aun así más rápido; rangos sin solape). Suite: **38 passed, 1 skipped, 6 subtests** (backend 22 + integración 13 + ranking/cold). Mejora mediana de tiempo: **−16%** (tok/s +19%), sobre el umbral del 5% de ruido.
+
 ### Comandos Fase F
 ```sh
 .venv-vulkan/bin/python /tmp/opencode/dev_real_infer.py
@@ -400,11 +436,13 @@ Integración quirúrgica: densos persistentes y buckets del head transpuestos (t
 .venv-vulkan/bin/python /tmp/opencode/dev_sharedx_bench.py
 .venv-vulkan/bin/python /tmp/opencode/dev_cold_bench.py
 .venv-vulkan/bin/python /tmp/opencode/dev_real_text_gdnJ.py
+.venv-vulkan/bin/python /tmp/opencode/dev_audit_harness.py 100 /tmp/opencode/real_text_faseH100.json
+.venv-vulkan/bin/python /tmp/opencode/dev_long_context.py
 ```
 
 ## 12. Outstanding work (priority order)
 
-Estado tras Fase J (0.675–0.757 tok/s sostenidos según temperatura; objetivo 1 tok/s abierto):
+Estado tras la auditoría integrada (mediana 0.931 tok/s; objetivo 1 tok/s aún abierto). Cerrado por la auditoría: límites QSA sin truncado, atención residente sin readback, writes KV agrupados, lifecycle de command buffers, caché de pipelines/FWHT, posiciones explícitas, aislamiento multi-bridge y test de crecimiento real (ver sección de auditoría).
 
 1. **Profiling**: hecho en Fases H–J (por componente, por formato, cProfile, microbenchmarks). El techo autoregresivo T=1 con shaders actuales está caracterizado: cómputo/latencia GEMV en Borealis + ~0.5 s de CPU (frío, GDN, Python).
 2. **Agotado con resultado negativo** (no reabrir sin evidencia nueva): `x` en memoria compartida sobre kernels transpuestos (Fase J P1, peor en 5/6 formas); batching de submissions sin más (medido ~13% en microbench de experts, ya aplicado donde importaba); fetch frío paralelo y caché cold mayor (Fases H/J, sin mejora sostenida); rotaciones DN en GPU (Fase I, peor); workgroup 256 (Fase H, peor en sostenido).

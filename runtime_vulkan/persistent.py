@@ -38,7 +38,15 @@ class PersistentPackedLinear:
         self.s_in = s_in
         self.s_out = s_out
         self.row_scale = None if row_scale is None else np.ascontiguousarray(row_scale, dtype=np.float32)
-        self.fwht = VulkanFWHT(ctx)
+        # Fase J §6: FWHT resources only when signs actually require them,
+        # with explicit dimension validation (no silent unsupported shapes).
+        def _fwht_ok(v):
+            return 0 < v <= 4096 and (v & (v - 1)) == 0
+        if self.s_in is not None and not _fwht_ok(n):
+            raise ValueError(f"FWHT s_in requires power-of-two n<=4096, got n={n}")
+        if self.s_out is not None and not _fwht_ok(self.m):
+            raise ValueError(f"FWHT s_out requires power-of-two m<=4096, got m={self.m}")
+        self.fwht = VulkanFWHT(ctx) if (self.s_in is not None or self.s_out is not None) else None
         self.splitk = int(splitk)
         self.local_size = int(local_size)
         self.transposed = bool(transposed)
@@ -102,9 +110,10 @@ class PersistentPackedLinear:
         self.codes_buf = ctx.create_buffer(data=codes_data, usage=U)
         self.scales_buf = ctx.create_buffer(data=self.scales_f.tobytes(), usage=U)
         self.lut_buf = ctx.create_buffer(data=self.lut_f.tobytes(), usage=U)
-        dummy = np.ones(max(m, n), dtype=np.float32)
-        self.sin_buf = ctx.create_buffer(data=(self.s_in if self.s_in is not None else dummy[:n]).astype(np.float32).tobytes(), usage=U)
-        self.sout_buf = ctx.create_buffer(data=(self.s_out if self.s_out is not None else dummy[:m]).astype(np.float32).tobytes(), usage=U)
+        self.sin_buf = (ctx.create_buffer(data=np.ascontiguousarray(self.s_in, np.float32), usage=U)
+                        if self.s_in is not None else None)
+        self.sout_buf = (ctx.create_buffer(data=np.ascontiguousarray(self.s_out, np.float32), usage=U)
+                         if self.s_out is not None else None)
         self.chunk = (n + self.splitk - 1) // self.splitk
         if self._use_partials:
             self.partials = ctx.create_buffer(size=m * self.splitk * 4, usage=D)
@@ -116,8 +125,10 @@ class PersistentPackedLinear:
             self.partials = None
             self.params_r = None
             self.params_g = ctx.create_buffer(data=np.array([m, n, self.codes.shape[1], 0], np.uint32).tobytes(), usage=U)
-        self.params_in = ctx.create_buffer(data=np.array([n, 1, 1 if self.s_in is not None else 0, 0], np.uint32).tobytes(), usage=U)
-        self.params_out = ctx.create_buffer(data=np.array([m, 1, 2 if self.s_out is not None else 0, 0], np.uint32).tobytes(), usage=U)
+        self.params_in = (ctx.create_buffer(data=np.array([n, 1, 1, 0], np.uint32).tobytes(), usage=U)
+                          if self.s_in is not None else None)
+        self.params_out = (ctx.create_buffer(data=np.array([m, 1, 2, 0], np.uint32).tobytes(), usage=U)
+                           if self.s_out is not None else None)
         out_buf = self.partials if self.partials is not None else self.y
         bufs_g = [self.codes_buf, self.scales_buf, self.lut_buf, self.xr, out_buf, self.params_g]
         if self.bit_off is not None:
@@ -127,10 +138,12 @@ class PersistentPackedLinear:
         self.dset_r = (ctx.create_descriptor_set(self.reduce_pipeline,
                                                  [self.partials, self.y, self.params_r])
                        if self.partials is not None else None)
-        self.dset_in = ctx.create_descriptor_set(self.fwht.pipeline,
-                                                 [self.x, self.sin_buf, self.xr, self.params_in])
-        self.dset_out = ctx.create_descriptor_set(self.fwht.pipeline,
-                                                  [self.y, self.sout_buf, self.yout, self.params_out])
+        self.dset_in = (ctx.create_descriptor_set(self.fwht.pipeline,
+                                                  [self.x, self.sin_buf, self.xr, self.params_in])
+                        if self.s_in is not None else None)
+        self.dset_out = (ctx.create_descriptor_set(self.fwht.pipeline,
+                                                   [self.y, self.sout_buf, self.yout, self.params_out])
+                         if self.s_out is not None else None)
         self.x_ptr = ctx.map_buffer(self.x)
         self.xr_ptr = ctx.map_buffer(self.xr)
         self.final_buf = self.yout if self.s_out is not None else self.y

@@ -3,8 +3,11 @@ layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer IQ    { float iq[]; };
 layout(std430, binding = 1) readonly buffer Cmp   { float cmp[]; };
 layout(std430, binding = 2) readonly buffer Pos   { uint pos[]; };
-layout(std430, binding = 3) readonly buffer Params { uint B; uint T; uint H; uint D; uint G; uint K; uint gs; uint pad; };
+layout(std430, binding = 3) readonly buffer Params { uint B; uint T; uint H; uint D; uint G; uint K; uint gs; uint W; };
 layout(std430, binding = 4) buffer       TopG  { int topg[]; };
+// Fase J §2: per-query used-group bitset in SSBO (no fixed-size local array).
+// Slice for query q is used[q * W .. q * W + W), W = ceil(G / 32).
+layout(std430, binding = 5) buffer       Used  { uint used[]; };
 
 void main() {
     uint q = gl_GlobalInvocationID.x;
@@ -12,14 +15,14 @@ void main() {
     uint b = q / T;
     uint t = q % T;
     uint completed = (pos[t] + 1u) / gs;
-    bool used[256];
-    for (uint g = 0u; g < G; ++g) used[g] = false;
+    uint ubase = q * W;
+    for (uint w = 0u; w < W; ++w) used[ubase + w] = 0u;
     for (uint k = 0u; k < K; ++k) {
         uint best_g = 0u;
         int best_bits = 0;
         bool found = false;
         for (uint g = 0u; g < G; ++g) {
-            if (used[g]) continue;
+            if (((used[ubase + (g >> 5u)] >> (g & 31u)) & 1u) != 0u) continue;
             float score = 0.0;
             uint coff = b * G * D + g * D;
             for (uint h = 0u; h < H; ++h) {
@@ -35,7 +38,7 @@ void main() {
             }
         }
         if (found) {
-            used[best_g] = true;
+            used[ubase + (best_g >> 5u)] |= (1u << (best_g & 31u));
             topg[q * K + k] = int(best_g);
         } else {
             topg[q * K + k] = -1;

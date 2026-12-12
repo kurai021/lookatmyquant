@@ -1,0 +1,72 @@
+#version 450
+layout(local_size_x = 64) in;
+
+// Fase J §2/§3: streaming online-softmax sparse attention directly over the
+// resident Vulkan KV cache. No fixed token/score arrays: tokens are generated
+// on the fly (selected groups, then the incomplete tail) and folded into a
+// running softmax accumulator, so any K / context length works.
+layout(std430, binding = 0) readonly buffer Q     { float q[]; };
+layout(std430, binding = 1) readonly buffer KC    { int kc[]; };
+layout(std430, binding = 2) readonly buffer VC    { int vc[]; };
+layout(std430, binding = 3) readonly buffer KS    { float ks[]; };
+layout(std430, binding = 4) readonly buffer VS    { float vs[]; };
+layout(std430, binding = 5) readonly buffer TopG  { int topg[]; };
+layout(std430, binding = 6) readonly buffer Pos   { uint posarr[]; };
+layout(std430, binding = 7) readonly buffer Params { uint p_B; uint p_T; uint p_H; uint p_KVH; uint p_N; uint p_D; uint p_gs; uint p_K; uint p_layer; uint p_mode; };
+layout(std430, binding = 8) buffer       Out   { float outv[]; };
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint qid = idx / p_H;
+    if (qid >= p_B * p_T) return;
+    uint h = idx - qid * p_H;
+    uint b = qid / p_T;
+    uint t = qid - b * p_T;
+    uint pos = posarr[t];
+    uint rep = p_H / p_KVH;
+    uint kh = h / rep;
+    uint completed = (pos + 1u) / p_gs;
+    uint tail_count = pos + 1u - completed * p_gs;
+    float inv = inversesqrt(float(p_D));
+    float acc[256];
+    for (uint d = 0u; d < p_D; ++d) acc[d] = 0.0;
+    float m = -1e30;
+    float sum = 0.0;
+    uint kvbase = (p_layer * p_KVH + kh) * p_N;
+    uint total = p_K * p_gs + tail_count;
+    for (uint v = 0u; v < total; ++v) {
+        uint tok;
+        if (v < p_K * p_gs) {
+            int g = topg[qid * p_K + (v / p_gs)];
+            // CPU masks selected groups >= completed; the tail covers them.
+            if (g < 0 || uint(g) >= completed) continue;
+            tok = uint(g) * p_gs + (v % p_gs);
+        } else {
+            tok = completed * p_gs + (v - p_K * p_gs);
+        }
+        if (tok > pos || tok >= p_N) continue;
+        uint krow = kvbase + tok;
+        float s = 0.0;
+        for (uint d = 0u; d < p_D; ++d) {
+            s += q[((b * p_H + h) * p_T + t) * p_D + d]
+               * float(kc[krow * p_D + d]) * ks[krow * (p_D / 32u) + d / 32u];
+        }
+        s *= inv;
+        if (s > m) {
+            float resc = exp(m - s);
+            sum *= resc;
+            for (uint d = 0u; d < p_D; ++d) acc[d] *= resc;
+            m = s;
+        }
+        float w = exp(s - m);
+        sum += w;
+        uint vrow = krow;
+        for (uint d = 0u; d < p_D; ++d) {
+            acc[d] += w * float(vc[vrow * p_D + d]) * vs[vrow * (p_D / 32u) + d / 32u];
+        }
+    }
+    uint qoff = ((b * p_H + h) * p_T + t) * p_D;
+    for (uint d = 0u; d < p_D; ++d) {
+        outv[qoff + d] = (sum > 0.0) ? acc[d] / sum : 0.0;
+    }
+}

@@ -158,3 +158,26 @@ def test_vulkan_fwht_matches_numpy(ctx, n):
     s = rng.choice(np.array([-1, 1], np.float32), n)
     got = VulkanFWHT(ctx)(x, s, 1)
     assert np.array_equal(got, fwht_pow2_np(x * s[None, :]))
+
+
+def test_command_recorder_reuse_10000(ctx):
+    """Fase J §5: reset/re-record/submit one recorder 10000 times without error."""
+    from runtime_vulkan import PersistentPackedLinear
+    rng = np.random.default_rng(9)
+    m, n = 64, 64
+    codes = rng.integers(0, 1 << 32, (m, rtr_wpr(n, "rtr2")), dtype=np.uint32)
+    scales = rng.uniform(.01, .04, m).astype(np.float16)
+    lut = rng.normal(0, 1, 4096).astype(np.float32)
+    eng = PersistentPackedLinear(ctx, "rtr2", codes, scales, lut, n)
+    x = rng.normal(0, 1, n).astype(np.float32)
+    want = eng(x)
+    before = ctx.stats()["submissions"]
+    for _ in range(10000):
+        eng.recorder.reset()
+        eng.recorder.begin()
+        eng._record_gemv(eng.recorder)
+        eng.recorder.end()
+        eng.recorder.submit(wait=True)
+    got = eng(x)
+    assert np.abs(got - want).max() < 1e-4 * max(float(np.abs(want).max()), 1e-6)
+    assert ctx.stats()["submissions"] - before >= 10000

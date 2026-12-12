@@ -5,7 +5,9 @@ Read-only with respect to the host driver; no environment or system changes.
 from __future__ import annotations
 
 import ctypes as C
+import hashlib
 import struct
+import threading
 from pathlib import Path
 from typing import Sequence
 
@@ -80,8 +82,32 @@ class VulkanContext:
         self.lib.vkGetDeviceQueue(self.device, self.queue_family, 0, C.byref(self.queue))
         self._select_memory_type()
         self._objects: list[tuple[str, object]] = []
+        # Fase J §5/§6: one host lock for queue + command/descriptor pool ops,
+        # resource counters for diagnostics, and a context-local pipeline cache
+        # keyed by (shader digest, binding count, local size).
+        self._lock = threading.RLock()
+        self._stats = {"buffers": 0, "descriptor_sets": 0, "pipelines_created": 0,
+                       "descriptor_pools": 0, "submissions": 0, "queue_waits": 0,
+                       "cmd_resets": 0, "scratch_resizes": 0}
+        self._pipeline_cache: dict[tuple, dict] = {}
+        self._cmd_ended = False
         self._cmd_pool = self._create_command_pool()
         self._cmd = self._allocate_command_buffer()
+
+    def _count(self, key: str, n: int = 1):
+        self._stats[key] = self._stats.get(key, 0) + n
+
+    def note_scratch_resize(self):
+        self._count("scratch_resizes")
+
+    def stats(self) -> dict:
+        out = dict(self._stats)
+        kinds: dict[str, int] = {}
+        for kind, _ in self._objects:
+            kinds[kind] = kinds.get(kind, 0) + 1
+        out["objects_by_kind"] = kinds
+        out["pipelines_cached"] = len(self._pipeline_cache)
+        return out
 
     # ------------------------------------------------------------------ bindings
     def _bind(self):
@@ -152,7 +178,7 @@ class VulkanContext:
         return bc
 
     def create_buffer(self, data=None, size=None, usage=0x20 | 0x4 | 0x2):
-        n = len(data) if data is not None else size
+        n = (data.nbytes if hasattr(data, "nbytes") else len(data)) if data is not None else size
         if n == 0:
             raise ValueError("empty buffer")
         bc = self._buffer_create_info(n, usage)
@@ -167,6 +193,7 @@ class VulkanContext:
         _check(self._vk["bind_mem"](self.device, buf, mem, 0), "vkBindBufferMemory")
         obj = {"buffer": buf, "memory": mem, "size": n, "alignment": mr.alignment, "mapped": None}
         self._objects.append(("buffer", obj))
+        self._count("buffers")
         if data is not None:
             self.write_buffer(obj, data)
         return obj
@@ -212,10 +239,26 @@ class VulkanContext:
         out = C.string_at(mapped, n)
         if n <= (1 << 20):
             self._vk["unmap"](self.device, obj["memory"])
+        else:
+            # Remember large mappings: Borealis permits one mapping per
+            # allocation, so re-mapping on the next read fails (Fase J).
+            obj["mapped"] = mapped.value
         return out
 
     # ------------------------------------------------------------------ pipelines
     def create_pipeline(self, spv: bytes, binding_count: int, local_size_x: int = 64):
+        # Fase J §6: context-local reuse for identical shader+configuration.
+        key = (hashlib.sha1(bytes(spv)).digest(), binding_count, int(local_size_x))
+        with self._lock:
+            cached = self._pipeline_cache.get(key)
+            if cached is not None:
+                return cached
+            obj = self._create_pipeline_uncached(spv, binding_count, local_size_x)
+            self._pipeline_cache[key] = obj
+            self._count("pipelines_created")
+            return obj
+
+    def _create_pipeline_uncached(self, spv: bytes, binding_count: int, local_size_x: int = 64):
         SM = _S("SM", [("sType", U32), ("pNext", VOIDP), ("flags", U32), ("codeSize", C.c_size_t),
                        ("pCode", C.POINTER(U32))])
         words = (U32 * (len(spv) // 4)).from_buffer_copy(spv)
@@ -266,6 +309,7 @@ class VulkanContext:
         dp.pPoolSizes = C.cast(C.byref(ps), C.POINTER(PS))
         pool = VOIDP()
         _check(self._vk["create_pool"](self.device, C.byref(dp), None, C.byref(pool)), "vkCreateDescriptorPool")
+        self._count("descriptor_pools")
         return pool
 
     def create_descriptor_set(self, pipeline, buffers):
@@ -279,21 +323,41 @@ class VulkanContext:
         dai = DAL(); dai.sType = 34; dai.descriptorPool = pipeline["pool"]; dai.descriptorSetCount = 1
         dai.pSetLayouts = C.cast(layouts, C.POINTER(VOIDP))
         dset = VOIDP()
-        _check(self._vk["alloc_sets"](self.device, C.byref(dai), C.byref(dset)), "vkAllocateDescriptorSets")
-        infos = (BI * len(buffers))()
-        writes = (W * len(buffers))()
-        for i, b in enumerate(buffers):
-            infos[i].buffer = b["buffer"]; infos[i].offset = 0; infos[i].range = 0xFFFFFFFFFFFFFFFF
-            writes[i].sType = 35; writes[i].dstSet = dset; writes[i].dstBinding = i
-            writes[i].descriptorCount = 1; writes[i].descriptorType = 7
-            writes[i].pBufferInfo = C.cast(C.byref(infos[i]), C.POINTER(BI))
-        self._vk["update_sets"](self.device, len(buffers), C.cast(writes, C.POINTER(W)), 0, None)
+        with self._lock:
+            _check(self._vk["alloc_sets"](self.device, C.byref(dai), C.byref(dset)), "vkAllocateDescriptorSets")
+            self._count("descriptor_sets")
+            infos = (BI * len(buffers))()
+            writes = (W * len(buffers))()
+            for i, b in enumerate(buffers):
+                infos[i].buffer = b["buffer"]; infos[i].offset = 0; infos[i].range = 0xFFFFFFFFFFFFFFFF
+                writes[i].sType = 35; writes[i].dstSet = dset; writes[i].dstBinding = i
+                writes[i].descriptorCount = 1; writes[i].descriptorType = 7
+                writes[i].pBufferInfo = C.cast(C.byref(infos[i]), C.POINTER(BI))
+            self._vk["update_sets"](self.device, len(buffers), C.cast(writes, C.POINTER(W)), 0, None)
         return dset
+
+    def update_descriptor_set(self, dset, buffers):
+        """Rebind an existing set to (possibly new) buffers, e.g. after cache growth."""
+        BI = _S("BI", [("buffer", VOIDP), ("offset", U64), ("range", U64)])
+        W = _S("W", [("sType", U32), ("pNext", VOIDP), ("dstSet", VOIDP), ("dstBinding", U32),
+                     ("descriptorCount", U32), ("descriptorType", U32),
+                     ("pImageInfo", VOIDP), ("pBufferInfo", C.POINTER(BI)), ("pTexelBufferView", VOIDP)])
+        with self._lock:
+            infos = (BI * len(buffers))()
+            writes = (W * len(buffers))()
+            for i, b in enumerate(buffers):
+                infos[i].buffer = b["buffer"]; infos[i].offset = 0; infos[i].range = 0xFFFFFFFFFFFFFFFF
+                writes[i].sType = 35; writes[i].dstSet = dset; writes[i].dstBinding = i
+                writes[i].descriptorCount = 1; writes[i].descriptorType = 7
+                writes[i].pBufferInfo = C.cast(C.byref(infos[i]), C.POINTER(BI))
+            self._vk["update_sets"](self.device, len(buffers), C.cast(writes, C.POINTER(W)), 0, None)
 
     # ------------------------------------------------------------------ command / dispatch
     def _create_command_pool(self):
         CP = _S("CP", [("sType", U32), ("pNext", VOIDP), ("flags", U32), ("queueFamilyIndex", U32)])
-        cp = CP(); cp.sType = 39; cp.queueFamilyIndex = self.queue_family
+        # VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT (0x2): required for
+        # vkResetCommandBuffer and for implicit reset in vkBeginCommandBuffer.
+        cp = CP(); cp.sType = 39; cp.flags = 0x2; cp.queueFamilyIndex = self.queue_family
         pool = VOIDP()
         _check(self._vk["create_cpool"](self.device, C.byref(cp), None, C.byref(pool)), "vkCreateCommandPool")
         return pool
@@ -303,28 +367,43 @@ class VulkanContext:
                        ("commandBufferCount", U32)])
         ca = CA(); ca.sType = 40; ca.commandPool = self._cmd_pool; ca.level = 0; ca.commandBufferCount = 1
         cmd = VOIDP()
-        _check(self._vk["alloc_cmds"](self.device, C.byref(ca), C.byref(cmd)), "vkAllocateCommandBuffers")
+        with self._lock:
+            _check(self._vk["alloc_cmds"](self.device, C.byref(ca), C.byref(cmd)), "vkAllocateCommandBuffers")
         return cmd
 
-    def dispatch(self, pipeline, descriptor_set, groups_x: int, groups_y: int = 1, groups_z: int = 1):
-        BG = _S("BG", [("sType", U32), ("pNext", VOIDP), ("flags", U32), ("pInheritanceInfo", VOIDP)])
-        bg = BG(); bg.sType = 42
-        _check(self._vk["begin_cmd"](self._cmd, C.byref(bg)), "vkBeginCommandBuffer")
-        self._vk["bind_pipe"](self._cmd, 1, pipeline["pipeline"])
-        sets = (VOIDP * 1)(descriptor_set)
-        self._vk["bind_sets"](self._cmd, 1, pipeline["layout"], 0, 1,
-                              C.cast(sets, C.POINTER(VOIDP)), 0, None)
-        self._vk["dispatch"](self._cmd, groups_x, groups_y, groups_z)
-        _check(self._vk["end_cmd"](self._cmd), "vkEndCommandBuffer")
+    def _submit_cmd(self, cmd, wait: bool = True):
+        """Submit one command buffer on the shared queue (host-synchronized)."""
         SI = _S("SI", [("sType", U32), ("pNext", VOIDP), ("waitSemaphoreCount", U32), ("pWaitSemaphores", VOIDP),
                        ("pWaitDstStageMask", VOIDP), ("commandBufferCount", U32),
                        ("pCommandBuffers", C.POINTER(VOIDP)),
                        ("signalSemaphoreCount", U32), ("pSignalSemaphores", VOIDP)])
-        cbs = (VOIDP * 1)(self._cmd)
+        cbs = (VOIDP * 1)(cmd)
         si = SI(); si.sType = 4; si.commandBufferCount = 1
         si.pCommandBuffers = C.cast(cbs, C.POINTER(VOIDP))
-        _check(self._vk["submit"](self.queue, 1, C.byref(si), VOIDP()), "vkQueueSubmit")
-        _check(self._vk["wait"](self.queue), "vkQueueWaitIdle")
+        with self._lock:
+            _check(self._vk["submit"](self.queue, 1, C.byref(si), VOIDP()), "vkQueueSubmit")
+            self._count("submissions")
+            if wait:
+                _check(self._vk["wait"](self.queue), "vkQueueWaitIdle")
+                self._count("queue_waits")
+
+    def dispatch(self, pipeline, descriptor_set, groups_x: int, groups_y: int = 1, groups_z: int = 1):
+        BG = _S("BG", [("sType", U32), ("pNext", VOIDP), ("flags", U32), ("pInheritanceInfo", VOIDP)])
+        bg = BG(); bg.sType = 42
+        with self._lock:
+            if self._cmd_ended:
+                _check(self._vk["reset_cmd"](self._cmd, 0), "vkResetCommandBuffer")
+                self._count("cmd_resets")
+                self._cmd_ended = False
+            _check(self._vk["begin_cmd"](self._cmd, C.byref(bg)), "vkBeginCommandBuffer")
+            self._vk["bind_pipe"](self._cmd, 1, pipeline["pipeline"])
+            sets = (VOIDP * 1)(descriptor_set)
+            self._vk["bind_sets"](self._cmd, 1, pipeline["layout"], 0, 1,
+                                  C.cast(sets, C.POINTER(VOIDP)), 0, None)
+            self._vk["dispatch"](self._cmd, groups_x, groups_y, groups_z)
+            _check(self._vk["end_cmd"](self._cmd), "vkEndCommandBuffer")
+            self._cmd_ended = True
+        self._submit_cmd(self._cmd, wait=True)
 
     # ------------------------------------------------------------------ persistent resources
     def map_buffer(self, obj) -> int:
@@ -349,7 +428,12 @@ class VulkanContext:
     def begin_record(self):
         BG = _S("BG", [("sType", U32), ("pNext", VOIDP), ("flags", U32), ("pInheritanceInfo", VOIDP)])
         bg = BG(); bg.sType = 42
-        _check(self._vk["begin_cmd"](self._cmd, C.byref(bg)), "vkBeginCommandBuffer")
+        with self._lock:
+            if self._cmd_ended:
+                _check(self._vk["reset_cmd"](self._cmd, 0), "vkResetCommandBuffer")
+                self._count("cmd_resets")
+                self._cmd_ended = False
+            _check(self._vk["begin_cmd"](self._cmd, C.byref(bg)), "vkBeginCommandBuffer")
 
     def record_dispatch(self, pipeline, descriptor_set, groups_x: int):
         self._vk["bind_pipe"](self._cmd, 1, pipeline["pipeline"])
@@ -366,18 +450,10 @@ class VulkanContext:
 
     def end_recorded(self):
         _check(self._vk["end_cmd"](self._cmd), "vkEndCommandBuffer")
+        self._cmd_ended = True
 
     def submit_recorded(self, wait: bool = True):
-        SI = _S("SI", [("sType", U32), ("pNext", VOIDP), ("waitSemaphoreCount", U32),
-                       ("pWaitSemaphores", VOIDP), ("pWaitDstStageMask", VOIDP),
-                       ("commandBufferCount", U32), ("pCommandBuffers", C.POINTER(VOIDP)),
-                       ("signalSemaphoreCount", U32), ("pSignalSemaphores", VOIDP)])
-        cbs = (VOIDP * 1)(self._cmd)
-        si = SI(); si.sType = 4; si.commandBufferCount = 1
-        si.pCommandBuffers = C.cast(cbs, C.POINTER(VOIDP))
-        _check(self._vk["submit"](self.queue, 1, C.byref(si), VOIDP()), "vkQueueSubmit")
-        if wait:
-            _check(self._vk["wait"](self.queue), "vkQueueWaitIdle")
+        self._submit_cmd(self._cmd, wait=wait)
 
     def create_recorder(self):
         return CommandRecorder(self, self._allocate_command_buffer())
@@ -396,7 +472,10 @@ class CommandRecorder:
         self.ended = False
 
     def reset(self):
-        _check(self.ctx._vk["reset_cmd"](self.cmd, 0), "vkResetCommandBuffer")
+        # Only valid once the buffer is no longer pending (all our submits wait).
+        with self.ctx._lock:
+            _check(self.ctx._vk["reset_cmd"](self.cmd, 0), "vkResetCommandBuffer")
+            self.ctx._count("cmd_resets")
         self.ended = False
 
     def begin(self):
@@ -428,13 +507,4 @@ class CommandRecorder:
     def submit(self, wait=True):
         if not self.ended:
             self.end()
-        SI = _S("SIR", [("sType", U32), ("pNext", VOIDP), ("waitSemaphoreCount", U32),
-                        ("pWaitSemaphores", VOIDP), ("pWaitDstStageMask", VOIDP),
-                        ("commandBufferCount", U32), ("pCommandBuffers", C.POINTER(VOIDP)),
-                        ("signalSemaphoreCount", U32), ("pSignalSemaphores", VOIDP)])
-        cbs = (VOIDP * 1)(self.cmd)
-        si = SI(); si.sType = 4; si.commandBufferCount = 1
-        si.pCommandBuffers = C.cast(cbs, C.POINTER(VOIDP))
-        _check(self.ctx._vk["submit"](self.ctx.queue, 1, C.byref(si), VOIDP()), "vkQueueSubmit")
-        if wait:
-            _check(self.ctx._vk["wait"](self.ctx.queue), "vkQueueWaitIdle")
+        self.ctx._submit_cmd(self.cmd, wait=wait)

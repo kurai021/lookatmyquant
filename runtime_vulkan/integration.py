@@ -379,13 +379,20 @@ class VulkanModelBridge:
                 print("  fallback:", u, flush=True)
 
     def restore(self):
+        # Fase J §8: remove only entries owned by this bridge; class patches
+        # stay installed while any other bridge still has live entries.
         for L, _ in self.impls:
             _REGISTRY.pop(id(L), None)
         for layer in self.gdn_layers:
             layer.__dict__.pop("_run_gdn", None)
-        _HEAD_REGISTRY.clear()
-        _MOE_REGISTRY.clear()
-        _FUSED_REGISTRY.clear()
-        _uninstall_moe_patch()
-        _uninstall_fused_patch()
-        _uninstall_patch()
+        _HEAD_REGISTRY.pop(id(self.model.lm_head), None)
+        for moe, _impl in getattr(self, "moe_impls", []):
+            _MOE_REGISTRY.pop(id(moe), None)
+        for stage in getattr(self, "fused_impls", []):
+            _FUSED_REGISTRY.pop(id(stage), None)
+        if not _MOE_REGISTRY:
+            _uninstall_moe_patch()
+        if not _FUSED_REGISTRY:
+            _uninstall_fused_patch()
+        if not _REGISTRY and not _HEAD_REGISTRY:
+            _uninstall_patch()
