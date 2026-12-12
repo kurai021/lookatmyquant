@@ -99,6 +99,7 @@ def _run_fused_batched(ent, x):
         impl.impl.stage_input(row)
         impl.impl.record_into(rec)
         prepared.append((L, impl))
+    rec.barrier()  # shader writes -> host reads below
     rec.end()
     rec.submit(wait=True)
     outs = []

@@ -169,6 +169,7 @@ class VulkanQSAEngine:
             rec.dispatch(self.rank_pipeline, self._rank_dset, (B * T + 63) // 64)
             rec.barrier()
         rec.dispatch(self.attn_pipeline, self._attn_dset, (B * T * H + 63) // 64)
+        rec.barrier()  # shader writes -> host read in read_buffer below
         rec.end()
         rec.submit(wait=True)
         out = ctx.read_buffer(out_buf, B * H * T * D * 4)

@@ -160,6 +160,16 @@ def test_vulkan_fwht_matches_numpy(ctx, n):
     assert np.array_equal(got, fwht_pow2_np(x * s[None, :]))
 
 
+def test_read_buffer_large_repeated(ctx):
+    """Fase J §1 regression: large read_buffer mappings are remembered, not re-mapped."""
+    data = np.arange(1 << 19, dtype=np.uint32)
+    buf = ctx.create_buffer(data=data, usage=0x20 | 0x2 | 0x4)
+    first = np.frombuffer(ctx.read_buffer(buf), np.uint32)
+    second = np.frombuffer(ctx.read_buffer(buf), np.uint32)
+    assert np.array_equal(first, data)
+    assert np.array_equal(second, data)
+
+
 def test_command_recorder_reuse_10000(ctx):
     """Fase J §5: reset/re-record/submit one recorder 10000 times without error."""
     from runtime_vulkan import PersistentPackedLinear

@@ -415,6 +415,8 @@ Rama `vulkan-runtime-audit` desde `0b5aa0f`. Baseline pre-cambios (×3, mismo pr
 
 Temperatura: baseline NAND 41.9→45.9 °C; finales 44.9→46.9 °C (más caliente y aun así más rápido; rangos sin solape). Suite: **38 passed, 1 skipped, 6 subtests** (backend 22 + integración 13 + ranking/cold). Mejora mediana de tiempo: **−16%** (tok/s +19%), sobre el umbral del 5% de ruido.
 
+**Cierre de dos revisiones posteriores (misma rama):** (1) *Visibilidad de memoria* — las barreras de los recorders ahora tienen destino `HOST` (`dstStageMask` incluye HOST, `dstAccessMask` incluye `HOST_READ`), `dispatch()` registra una barrera equivalente antes de `end`, y si el tipo de memoria elegido no fuera coherente se aplican `vkFlushMappedMemoryRanges`/`vkInvalidateMappedMemoryRanges` en writes/reads (en este host el tipo elegido es coherente: no-op). Test de regresión: `test_read_buffer_large_repeated`. (2) *Oracle de la ruta residente* — `test_resident_engine_full_budget_oracle`: escribe una KV cache real de 2048 posiciones en 2 capas, ejecuta `VulkanQSAEngine` (rank+atención en una submission, offsets por capa) en pos 2002/2047 con `read_numpy` prohibido por espía, y compara contra `qsa_attention_torch`. Sostenido tras los fixes: 0.919 tok/s (corrida única), IDs 100/100 idénticos al baseline.
+
 ### Comandos Fase F
 ```sh
 .venv-vulkan/bin/python /tmp/opencode/dev_real_infer.py

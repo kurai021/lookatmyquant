@@ -91,6 +91,7 @@ class VulkanContext:
                        "cmd_resets": 0, "scratch_resizes": 0}
         self._pipeline_cache: dict[tuple, dict] = {}
         self._cmd_ended = False
+        self._mapped_registry: dict[int, dict] = {}
         self._cmd_pool = self._create_command_pool()
         self._cmd = self._allocate_command_buffer()
 
@@ -154,6 +155,8 @@ class VulkanContext:
         B["copy_buffer"] = bind("vkCmdCopyBuffer", [VOIDP, VOIDP, VOIDP, U32, VOIDP], None)
         B["submit"] = bind("vkQueueSubmit", [VOIDP, U32, VOIDP, VOIDP])
         B["wait"] = bind("vkQueueWaitIdle", [VOIDP])
+        B["flush_mem"] = bind("vkFlushMappedMemoryRanges", [VOIDP, U32, VOIDP])
+        B["invalidate_mem"] = bind("vkInvalidateMappedMemoryRanges", [VOIDP, U32, VOIDP])
 
     def _select_memory_type(self):
         MT = _S("MT", [("propertyFlags", U32), ("heapIndex", U32)])
@@ -169,6 +172,10 @@ class VulkanContext:
         candidates = [t for t in self.memory_types if (t["flags"] & 0x7) == 0x7]
         self.memory_type = (candidates[0] if candidates else
                             next(t for t in self.memory_types if t["flags"] & 0x2))["index"]
+        # Fase J §1: host-coherency of the selected type decides whether
+        # flush/invalidate range calls are required around host accesses.
+        _chosen = next(t for t in self.memory_types if t["index"] == self.memory_type)
+        self._host_coherent = bool(_chosen["flags"] & 0x4)
 
     # ------------------------------------------------------------------ structs
     def _buffer_create_info(self, size, usage):
@@ -223,19 +230,44 @@ class VulkanContext:
             mapped = VOIDP()
             _check(self._vk["map"](self.device, obj["memory"], 0, obj["size"], 0, C.byref(mapped)), "vkMapMemory")
         C.memmove(mapped, src, nbytes)
+        if not self._host_coherent:
+            self._flush_range(obj, 0, nbytes)
         # Do not unmap large allocations: Borealis segfaults on vkUnmapMemory for big mappings.
         if obj["size"] <= (1 << 20):
             self._vk["unmap"](self.device, obj["memory"])
         else:
             obj["mapped"] = mapped.value
+            self._mapped_registry[mapped.value] = obj
         return obj
+
+    def _mapped_range(self, obj, offset: int, size: int):
+        MRG = _S("MRG", [("sType", U32), ("pNext", VOIDP), ("memory", VOIDP),
+                         ("offset", U64), ("size", U64)])
+        r = MRG(); r.sType = 5; r.memory = obj["memory"]; r.offset = offset; r.size = size
+        return r
+
+    def _flush_range(self, obj, offset: int, size: int):
+        if self._host_coherent:
+            return
+        r = self._mapped_range(obj, offset, size)
+        _check(self._vk["flush_mem"](self.device, 1, C.byref(r)), "vkFlushMappedMemoryRanges")
+
+    def invalidate_obj(self, obj, size: int | None = None):
+        """Make GPU writes visible to host reads on non-coherent memory (no-op if coherent)."""
+        if self._host_coherent:
+            return
+        n = obj["size"] if size is None else size
+        r = self._mapped_range(obj, 0, n)
+        _check(self._vk["invalidate_mem"](self.device, 1, C.byref(r)), "vkInvalidateMappedMemoryRanges")
 
     def read_buffer(self, obj, size=None):
         n = obj["size"] if size is None else size
         if obj.get("mapped") is not None:
+            self.invalidate_obj(obj, n)
             return C.string_at(C.c_void_p(obj["mapped"]), n)
         mapped = VOIDP()
         _check(self._vk["map"](self.device, obj["memory"], 0, n, 0, C.byref(mapped)), "vkMapMemory(read)")
+        self.invalidate_obj(obj, n)
         out = C.string_at(mapped, n)
         if n <= (1 << 20):
             self._vk["unmap"](self.device, obj["memory"])
@@ -401,6 +433,7 @@ class VulkanContext:
             self._vk["bind_sets"](self._cmd, 1, pipeline["layout"], 0, 1,
                                   C.cast(sets, C.POINTER(VOIDP)), 0, None)
             self._vk["dispatch"](self._cmd, groups_x, groups_y, groups_z)
+            self._barrier_cmd(self._cmd)  # shader writes -> host reads (Fase J §1)
             _check(self._vk["end_cmd"](self._cmd), "vkEndCommandBuffer")
             self._cmd_ended = True
         self._submit_cmd(self._cmd, wait=True)
@@ -416,7 +449,15 @@ class VulkanContext:
         _check(self._vk["map"](self.device, obj["memory"], 0, obj["size"], 0, C.byref(mapped)),
                "vkMapMemory(persistent)")
         obj["mapped"] = mapped.value
+        self._mapped_registry[mapped.value] = obj
         return obj["mapped"]
+
+    def _barrier_cmd(self, cmd):
+        """Compute barrier whose destination includes HOST (shader writes -> host reads)."""
+        MB = _S("MB", [("sType", U32), ("pNext", VOIDP),
+                       ("srcAccessMask", U32), ("dstAccessMask", U32)])
+        mb = MB(); mb.sType = 46; mb.srcAccessMask = 0x40; mb.dstAccessMask = 0x20 | 0x40 | 0x4000
+        self._vk["barrier"](cmd, 0x800, 0x800 | 0x4000, 0, 1, C.byref(mb), 0, None, 0, None)
 
     def write_mapped(self, ptr: int, data, size: int | None = None):
         if isinstance(data, memoryview):
@@ -424,6 +465,10 @@ class VulkanContext:
         data = bytes(data)
         n = len(data) if size is None else size
         C.memmove(C.c_void_p(ptr), data, n)
+        if not self._host_coherent:
+            obj = self._mapped_registry.get(ptr)
+            if obj is not None:
+                self._flush_range(obj, 0, n)
 
     def begin_record(self):
         BG = _S("BG", [("sType", U32), ("pNext", VOIDP), ("flags", U32), ("pInheritanceInfo", VOIDP)])
@@ -443,10 +488,7 @@ class VulkanContext:
         self._vk["dispatch"](self._cmd, groups_x, 1, 1)
 
     def record_barrier(self):
-        MB = _S("MB", [("sType", U32), ("pNext", VOIDP),
-                       ("srcAccessMask", U32), ("dstAccessMask", U32)])
-        mb = MB(); mb.sType = 46; mb.srcAccessMask = 0x40; mb.dstAccessMask = 0x20 | 0x40
-        self._vk["barrier"](self._cmd, 0x800, 0x800, 0, 1, C.byref(mb), 0, None, 0, None)
+        self._barrier_cmd(self._cmd)
 
     def end_recorded(self):
         _check(self._vk["end_cmd"](self._cmd), "vkEndCommandBuffer")
@@ -496,9 +538,7 @@ class CommandRecorder:
         self.ctx._vk["copy_buffer"](self.cmd, src["buffer"], dst["buffer"], 1, C.byref(c))
 
     def barrier(self):
-        MB = _S("MBR", [("sType", U32), ("pNext", VOIDP), ("srcAccessMask", U32), ("dstAccessMask", U32)])
-        mb = MB(); mb.sType = 46; mb.srcAccessMask = 0x40; mb.dstAccessMask = 0x20 | 0x40
-        self.ctx._vk["barrier"](self.cmd, 0x800, 0x800, 0, 1, C.byref(mb), 0, None, 0, None)
+        self.ctx._barrier_cmd(self.cmd)
 
     def end(self):
         _check(self.ctx._vk["end_cmd"](self.cmd), "vkEndCommandBuffer")

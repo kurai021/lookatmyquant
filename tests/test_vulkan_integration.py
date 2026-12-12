@@ -82,6 +82,45 @@ def test_qsa_attention_full_budget(ctx):
         assert err < 2e-3 * max(float(np.abs(want).max()), 1e-12), f"pos={p} err={err}"
 
 
+def test_resident_engine_full_budget_oracle(ctx):
+    """Fase J §2 follow-up: resident engine (rank+attn, layer offsets) vs CPU oracle."""
+    from runtime_cuda.qwen4.attention import quantize_kv, qsa_attention_torch, select_qsa_groups
+    from runtime_vulkan import VulkanKVCache
+    from runtime_vulkan.attention import VulkanQSAEngine
+    rng = np.random.default_rng(2024)
+    L, KVH, N, D, gs, H, Hi, Di = 2, 2, 2048, 128, 4, 16, 4, 128
+    vc = VulkanKVCache(ctx, L, KVH, N, D)
+    layer_data = []
+    for li in range(L):
+        kf = torch.from_numpy(rng.normal(0, 1, (1, KVH, N, D)).astype(np.float32))
+        vf = torch.from_numpy(rng.normal(0, 1, (1, KVH, N, D)).astype(np.float32))
+        vc.write(li, kf, vf, np.arange(N, dtype=np.uint32))
+        kq, ks = quantize_kv(kf, "q8_0")
+        vq, vs = quantize_kv(vf, "q8_0")
+        layer_data.append((kq, vq, ks, vs))
+    engine = VulkanQSAEngine(ctx, vc)
+    q = torch.from_numpy(rng.normal(0, .3, (1, H, 1, D)).astype(np.float32))
+    iq = torch.from_numpy(rng.normal(0, 1, (1, 1, Hi, Di)).astype(np.float32))
+    cmp_t = torch.from_numpy(rng.normal(0, 1, (1, N // gs, Di)).astype(np.float32))
+
+    def _forbidden_readback():
+        raise AssertionError("resident attention must not read back the KV cache")
+    orig_read = vc.read_numpy
+    vc.read_numpy = _forbidden_readback
+    try:
+        for li in (1, 0):
+            kq, vq, ks, vs = layer_data[li]
+            for p in (2047, 2002):
+                pos = torch.tensor([p])
+                top = select_qsa_groups(iq, cmp_t, pos, 2048, gs)
+                want = qsa_attention_torch(q, kq, vq, ks, vs, top, pos, D**-0.5, gs, 1)
+                got = engine.attend(q, iq, cmp_t, pos, 2048, gs, li, True)
+                err = float(np.abs(got.numpy() - want.numpy()).max())
+                assert err < 2e-3 * max(float(np.abs(want).max()), 1e-12), f"layer={li} pos={p} err={err}"
+    finally:
+        vc.read_numpy = orig_read
+
+
 def test_kv_cache_incremental_writes(ctx):
     from runtime_cuda.qwen4.attention import quantize_kv
     from runtime_vulkan import VulkanKVCache

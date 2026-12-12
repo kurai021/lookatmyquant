@@ -199,6 +199,7 @@ class PersistentPackedLinear:
         recorder.barrier()
 
     def read_output(self) -> np.ndarray:
+        self.ctx.invalidate_obj(self.final_buf, self.m * 4)
         out = np.ctypeslib.as_array(
             C.cast(C.c_void_p(self.y_ptr), C.POINTER(C.c_float)), shape=(self.m,)).copy()
         if self.row_scale is not None:
@@ -211,6 +212,7 @@ class PersistentPackedLinear:
         if self.s_in is None:
             self.ctx.write_mapped(self.xr_ptr, x.tobytes(), x.nbytes)
         self.recorder.submit(wait=True)
+        self.ctx.invalidate_obj(self.final_buf, self.m * 4)
         out = np.ctypeslib.as_array(
             C.cast(C.c_void_p(self.y_ptr), C.POINTER(C.c_float)), shape=(self.m,)).copy()
         if self.row_scale is not None:
