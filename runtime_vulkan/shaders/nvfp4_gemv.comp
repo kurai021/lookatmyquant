@@ -1,0 +1,26 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Codes  { uint codes[]; };
+layout(std430, binding = 1) readonly buffer Scales { uint scales[]; };
+layout(std430, binding = 2) readonly buffer E4M3   { float e4m3[]; };
+layout(std430, binding = 3) readonly buffer Outer  { float outer[]; };
+layout(std430, binding = 4) readonly buffer Xbuf   { float x[]; };
+layout(std430, binding = 5) buffer       Ybuf   { float y[]; };
+layout(std430, binding = 6) readonly buffer Params { uint p_m; uint p_n; uint p_code_words; uint p_scale_words; };
+
+const float E2M1[16] = float[16](
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0);
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= p_m) return;
+    float sum = 0.0;
+    for (uint j = 0u; j < p_n; ++j) {
+        uint byte = codes[row * p_code_words + (j >> 1u)] & 255u;
+        uint nib = (byte >> (4u * (j & 1u))) & 15u;
+        uint sb = scales[row * p_scale_words + (j >> 4u)] & 255u;
+        sum += E2M1[nib] * e4m3[sb] * x[j];
+    }
+    y[row] = sum * outer[row];
+}

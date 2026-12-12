@@ -1,0 +1,46 @@
+#version 450
+#ifndef LS
+#define LS 64
+#endif
+layout(local_size_x = LS, local_size_y = 1, local_size_z = 1) in;
+
+// Transposed codes layout: codes[word * p_m + row]. Invocation id = k * p_m + row
+// so consecutive threads are consecutive rows at the same column step (coalesced).
+layout(std430, binding = 0) readonly buffer Codes  { uint codes[]; };
+layout(std430, binding = 1) readonly buffer Scales { float scales[]; };
+layout(std430, binding = 2) readonly buffer Lut    { float lut[]; };
+layout(std430, binding = 3) readonly buffer Xbuf   { float x[]; };
+layout(std430, binding = 4) readonly buffer Offs   { uint bit_off[]; };
+layout(std430, binding = 5) buffer       Partials { float partials[]; };
+layout(std430, binding = 6) readonly buffer Params { uint p_m; uint p_n; uint p_wpr; uint p_lut_offset; uint p_chunk; uint p_splitk; uint p_pad0; uint p_pad1; };
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uint k = id / p_m;
+    uint row = id - k * p_m;
+    if (k >= p_splitk) return;
+    uint j0 = k * p_chunk;
+    if (j0 >= p_n) { partials[row * p_splitk + k] = 0.0; return; }
+    uint j1 = min(p_n, j0 + p_chunk);
+    float sum = 0.0;
+    float comp = 0.0;
+    float scale = scales[row];
+    for (uint j = j0; j < j1; ++j) {
+        uint bo = bit_off[j];
+        uint wi = bo >> 5u;
+        uint sh = bo & 31u;
+        uint lo = codes[wi * p_m + row];
+        uint hi = (wi + 1u < p_wpr) ? codes[(wi + 1u) * p_m + row] : 0u;
+        uint state;
+        if (sh == 0u) {
+            state = lo & 4095u;
+        } else {
+            state = ((lo >> sh) | (hi << (32u - sh))) & 4095u;
+        }
+        float term = lut[p_lut_offset + state] * scale * x[j] - comp;
+        float tsum = sum + term;
+        comp = (tsum - sum) - term;
+        sum = tsum;
+    }
+    partials[row * p_splitk + k] = sum;
+}

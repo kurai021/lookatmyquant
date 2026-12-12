@@ -1,0 +1,24 @@
+#version 450
+#ifndef LS
+#define LS 64
+#endif
+layout(local_size_x = LS, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Partials { float partials[]; };
+layout(std430, binding = 1) buffer       Ybuf     { float y[]; };
+layout(std430, binding = 2) readonly buffer Params { uint p_m; uint p_splitk; uint p_pad0; uint p_pad1; };
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= p_m) return;
+    float sum = 0.0;
+    float comp = 0.0;
+    uint base = row * p_splitk;
+    for (uint k = 0u; k < p_splitk; ++k) {
+        float term = partials[base + k] - comp;
+        float tsum = sum + term;
+        comp = (tsum - sum) - term;
+        sum = tsum;
+    }
+    y[row] = sum;
+}

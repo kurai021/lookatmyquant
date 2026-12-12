@@ -1,0 +1,35 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer       State  { float S[]; };
+layout(std430, binding = 1) readonly buffer Q    { float q[]; };
+layout(std430, binding = 2) readonly buffer K    { float k[]; };
+layout(std430, binding = 3) readonly buffer V    { float v[]; };
+layout(std430, binding = 4) readonly buffer Dec  { float dec[]; };
+layout(std430, binding = 5) readonly buffer Beta { float beta[]; };
+layout(std430, binding = 6) buffer       Out   { float yout[]; };
+layout(std430, binding = 7) readonly buffer Params { uint HV; uint DK; uint DV; uint pad; };
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= HV * DV) return;
+    uint h = idx / DV;
+    uint dv = idx % DV;
+    uint sbase = h * DK * DV + dv;
+    float d = dec[h];
+    float b = beta[h];
+    float vpred = 0.0;
+    for (uint dk = 0u; dk < DK; ++dk) {
+        uint p = sbase + dk * DV;
+        S[p] *= d;
+        vpred += S[p] * k[h * DK + dk];
+    }
+    float delta = (v[idx] - vpred) * b;
+    float o = 0.0;
+    for (uint dk = 0u; dk < DK; ++dk) {
+        uint p = sbase + dk * DV;
+        float s = S[p] + k[h * DK + dk] * delta;
+        S[p] = s;
+        o += s * q[h * DK + dk];
+    }
+    yout[idx] = o;
+}

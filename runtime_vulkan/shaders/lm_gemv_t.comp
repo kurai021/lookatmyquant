@@ -1,0 +1,53 @@
+#version 450
+#ifndef BITS
+#define BITS 8
+#endif
+#ifndef LS
+#define LS 64
+#endif
+layout(local_size_x = LS, local_size_y = 1, local_size_z = 1) in;
+
+// Transposed codes layout: codes[word * p_m + row]. Invocation id = k * p_m + row
+// so consecutive threads are consecutive rows at the same column step (coalesced).
+layout(std430, binding = 0) readonly buffer Codes  { uint codes[]; };
+layout(std430, binding = 1) readonly buffer Scales { float scales[]; };
+layout(std430, binding = 2) readonly buffer Lut    { float lut[]; };
+layout(std430, binding = 3) readonly buffer Xbuf   { float x[]; };
+layout(std430, binding = 4) buffer       Partials { float partials[]; };
+layout(std430, binding = 5) readonly buffer Params { uint p_m; uint p_n; uint p_codes; uint p_lut_offset; uint p_chunk; uint p_splitk; uint p_pad0; uint p_pad1; };
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uint k = id / p_m;
+    uint row = id - k * p_m;
+    if (k >= p_splitk) return;
+    uint j0 = k * p_chunk;
+    if (j0 >= p_n) { partials[row * p_splitk + k] = 0.0; return; }
+    uint j1 = min(p_n, j0 + p_chunk);
+    float sum = 0.0;
+    float comp = 0.0;
+    float scale = scales[row];
+    for (uint j = j0; j < j1; ++j) {
+        uint code;
+        if (BITS == 8u) {
+            code = (codes[(j >> 2u) * p_m + row] >> (8u * (j & 3u))) & 255u;
+        } else if (BITS == 4u) {
+            code = (codes[(j >> 3u) * p_m + row] >> (4u * (j & 7u))) & 15u;
+        } else if (BITS == 6u) {
+            uint v = codes[(j >> 2u) * p_m + row];
+            code = (v >> (6u * (j & 3u))) & 63u;
+        } else {  // 5 bits, little-endian uint32 stream
+            uint bp = j * 5u;
+            uint wi = bp >> 5u;
+            uint sh = bp & 31u;
+            uint lo = codes[wi * p_m + row];
+            uint hi = (wi + 1u < p_codes) ? codes[(wi + 1u) * p_m + row] : 0u;
+            code = (sh == 0u) ? (lo & 31u) : (((lo >> sh) | (hi << (32u - sh))) & 31u);
+        }
+        float term = lut[p_lut_offset + code] * scale * x[j] - comp;
+        float tsum = sum + term;
+        comp = (tsum - sum) - term;
+        sum = tsum;
+    }
+    partials[row * p_splitk + k] = sum;
+}

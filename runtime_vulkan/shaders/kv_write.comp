@@ -1,0 +1,26 @@
+#version 450
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer NewKV  { float nv[]; };
+layout(std430, binding = 1) readonly buffer Pos   { uint pos[]; };
+layout(std430, binding = 2) buffer       Codes { int codes[]; };
+layout(std430, binding = 3) buffer       Scales{ float scales[]; };
+layout(std430, binding = 4) readonly buffer Params { uint p_T; uint p_N; uint p_D; uint p_KVH; uint p_layer; uint p_head; uint p_pad0; uint p_pad1; } prm;
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint blk = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    if (t >= prm.p_T || blk >= prm.p_D / 32u) return;
+    uint d0 = blk * 32u;
+    float mx = 0.0;
+    for (uint j = 0u; j < 32u; ++j) mx = max(mx, abs(nv[t * prm.p_D + d0 + j]));
+    float scale = max(mx, 1e-8) / 127.0;
+    uint base = ((prm.p_layer * prm.p_KVH + prm.p_head) * prm.p_N + pos[t] % prm.p_N);
+    if (lane == 0u) {
+        float half_scale = unpackHalf2x16(packHalf2x16(vec2(scale, 0.0))).x;
+        scales[base * (prm.p_D / 32u) + blk] = half_scale;
+    }
+    float v = nv[t * prm.p_D + d0 + lane];
+    int q = int(round(clamp(v / scale, -127.0, 127.0)));
+    codes[base * prm.p_D + d0 + lane] = q;
+}

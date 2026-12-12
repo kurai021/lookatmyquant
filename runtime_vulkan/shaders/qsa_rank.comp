@@ -1,0 +1,44 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer IQ    { float iq[]; };
+layout(std430, binding = 1) readonly buffer Cmp   { float cmp[]; };
+layout(std430, binding = 2) readonly buffer Pos   { uint pos[]; };
+layout(std430, binding = 3) readonly buffer Params { uint B; uint T; uint H; uint D; uint G; uint K; uint gs; uint pad; };
+layout(std430, binding = 4) buffer       TopG  { int topg[]; };
+
+void main() {
+    uint q = gl_GlobalInvocationID.x;
+    if (q >= B * T) return;
+    uint b = q / T;
+    uint t = q % T;
+    uint completed = (pos[t] + 1u) / gs;
+    bool used[256];
+    for (uint g = 0u; g < G; ++g) used[g] = false;
+    for (uint k = 0u; k < K; ++k) {
+        uint best_g = 0u;
+        int best_bits = 0;
+        bool found = false;
+        for (uint g = 0u; g < G; ++g) {
+            if (used[g]) continue;
+            float score = 0.0;
+            uint coff = b * G * D + g * D;
+            for (uint h = 0u; h < H; ++h) {
+                uint ioff = ((b * T + t) * H + h) * D;
+                float dot = 0.0;
+                for (uint d = 0u; d < D; ++d) dot += iq[ioff + d] * cmp[coff + d];
+                score += max(dot, 0.0);
+            }
+            // CPU masks ineligible groups with -inf, then ranks by the exact FP32 bits.
+            int bits = (g >= completed) ? -2139095040 : int(floatBitsToUint(score));
+            if (!found || bits > best_bits || (bits == best_bits && g < best_g)) {
+                found = true; best_bits = bits; best_g = g;
+            }
+        }
+        if (found) {
+            used[best_g] = true;
+            topg[q * K + k] = int(best_g);
+        } else {
+            topg[q * K + k] = -1;
+        }
+    }
+}

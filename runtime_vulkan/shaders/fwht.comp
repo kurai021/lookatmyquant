@@ -1,0 +1,40 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InBuf  { float vin[]; };
+layout(std430, binding = 1) readonly buffer Signs  { float signs[]; };
+layout(std430, binding = 2) buffer       OutBuf { float vout[]; };
+layout(std430, binding = 3) readonly buffer Params { uint p_n; uint p_rows; uint p_apply_signs; uint p_pad; };
+
+shared float tmp[4096];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= p_rows) return;
+    uint n = p_n;
+    uint lid = gl_LocalInvocationID.x;
+    for (uint i = lid; i < n; i += 64u) {
+        float v = vin[row * n + i];
+        if (p_apply_signs == 1u) v *= signs[i];
+        tmp[i] = v;
+    }
+    barrier();
+    for (uint h = 1u; h < n; h <<= 1u) {
+        for (uint i = lid; i < n; i += 64u) {
+            uint partner = i ^ h;
+            if (i < partner) {
+                float a = tmp[i];
+                float b = tmp[partner];
+                tmp[i] = a + b;
+                tmp[partner] = a - b;
+            }
+        }
+        barrier();
+    }
+    float norm = inversesqrt(float(n));
+    for (uint i = lid; i < n; i += 64u) {
+        float v = tmp[i] * norm;
+        if (p_apply_signs == 2u) v *= signs[i];
+        vout[row * n + i] = v;
+    }
+}

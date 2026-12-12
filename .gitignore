@@ -19,3 +19,7 @@ runtime_swift/.swiftpm/
 *.egg-info/
 build/
 uv.lock
+# Vulkan backend (local-only artifacts; shaders compile from .comp sources)
+.venv-vulkan/
+.real_model/
+runtime_vulkan/shaders/*.spv

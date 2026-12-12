@@ -1,0 +1,43 @@
+#version 450
+#ifndef BITS
+#define BITS 8
+#endif
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Codes  { uint codes[]; };
+layout(std430, binding = 1) readonly buffer Scales { float scales[]; };
+layout(std430, binding = 2) readonly buffer Lut    { float lut[]; };
+layout(std430, binding = 3) readonly buffer Xbuf   { float x[]; };
+layout(std430, binding = 4) buffer       Ybuf   { float y[]; };
+layout(std430, binding = 5) readonly buffer Params { uint p_m; uint p_n; uint p_codes; uint p_lut_offset; };
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= p_m) return;
+    float sum = 0.0;
+    float comp = 0.0;
+    float scale = scales[row];
+    for (uint j = 0u; j < p_n; ++j) {
+        uint code;
+        if (BITS == 8u) {
+            code = (codes[row * p_codes + (j >> 2u)] >> (8u * (j & 3u))) & 255u;
+        } else if (BITS == 4u) {
+            code = (codes[row * p_codes + (j >> 3u)] >> (4u * (j & 7u))) & 15u;
+        } else if (BITS == 6u) {
+            uint v = codes[row * p_codes + (j >> 2u)];
+            code = (v >> (6u * (j & 3u))) & 63u;
+        } else {  // 5 bits, little-endian uint32 stream
+            uint bp = j * 5u;
+            uint wi = bp >> 5u;
+            uint sh = bp & 31u;
+            uint lo = codes[row * p_codes + wi];
+            uint hi = (wi + 1u < p_codes) ? codes[row * p_codes + wi + 1u] : 0u;
+            code = (sh == 0u) ? (lo & 31u) : (((lo >> sh) | (hi << (32u - sh))) & 31u);
+        }
+        float term = lut[p_lut_offset + code] * scale * x[j] - comp;
+        float tsum = sum + term;
+        comp = (tsum - sum) - term;
+        sum = tsum;
+    }
+    y[row] = sum;
+}

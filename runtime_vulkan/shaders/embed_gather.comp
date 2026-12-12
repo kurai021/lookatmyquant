@@ -1,0 +1,13 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Ids    { uint ids[]; };
+layout(std430, binding = 1) readonly buffer Table  { float table[]; };
+layout(std430, binding = 2) buffer       Out   { float outv[]; };
+layout(std430, binding = 3) readonly buffer Params { uint p_T; uint p_D; uint p_pad0; uint p_pad1; };
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p_T * p_D) return;
+    uint t = idx / p_D;
+    uint d = idx % p_D;
+    outv[idx] = table[ids[t] * p_D + d];
+}
