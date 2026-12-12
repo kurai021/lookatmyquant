@@ -93,7 +93,7 @@ class VulkanKVCache:
             # Longer prefill than anticipated: recreate sets with a larger staging buffer.
             self._staging_tokens = T
             self._sets.clear()
-        # Fase J §4: all heads' K+V writes in ONE submission (was 2 submits/head).
+        # Phase J §4: all heads' K+V writes in ONE submission (was 2 submits/head).
         if self._write_rec is None:
             self._write_rec = ctx.create_recorder()
         if self._write_rec_used:

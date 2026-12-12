@@ -1,51 +1,51 @@
 # LookAtMyQuant — Vulkan backend engineering log
 
-**HEAD:** `42cd33945fe88e9908b16f2dfe5f41d025f16cb0` (el trabajo Vulkan vive sin commitear en `runtime_vulkan/`, `tests/test_vulkan_*.py` y este log)
-**Status:** active development, **Fase G completada y medida**. Previous T0/T1 readiness reports are historical only and are no longer gates.
+**HEAD:** `42cd33945fe88e9908b16f2dfe5f41d025f16cb0` (the Vulkan work lives uncommitted on top of it in `runtime_vulkan/`, `tests/test_vulkan_*.py` and this log; backup branch `vulkan-backup-phase-j` at `0b5aa0f`, audit branch `vulkan-runtime-audit`)
+**Status:** active development, **Phase G completed and measured**. Previous T0/T1 readiness reports are historical only and are no longer gates.
 **Host:** Apple M2 Pro (G14S B1), Borealis / Honeykrisp-derived Vulkan 1.4.363, ARM64 Linux, 16 GB unified memory.
-**Environment:** isolated `.venv-vulkan/` (numpy 2.5.5, pytest 9.2.0, torch 2.15.0+cpu, safetensors 0.8.0); no system packages modified. Sin cambios de driver/sistema/Ollama; checkpoint real en `.real_model/` (excluido de git).
+**Environment:** isolated `.venv-vulkan/` (numpy 2.5.5, pytest 9.2.0, torch 2.15.0+cpu, safetensors 0.8.0); no system packages modified. No driver/system/Ollama changes; real checkpoint in `.real_model/` (excluded from git).
 
-## 0. Estado actual (resumen ejecutivo al cierre de Fase G)
+## 0. Current status (executive summary at Phase G close)
 
-**Qué se hizo, por fase:**
+**What was done, by phase:**
 
-| Fase | Resultado medido |
+| Phase | Measured result |
 |---|---|
-| A — motor persistente | Buffers/descriptores/command buffers creados una vez: **10–14×** por GEMV frente a crear recursos por llamada. Hallazgo driver: un solo mapping activo por `VkDeviceMemory`. |
-| B — cobertura de kernels | Dense FP16/BF16, RHT bloque-16, NVFP4 y paso recurrente GDN implementados y validados contra referencias NumPy. |
-| C — primer recorrido | Fixture sintético end-to-end con linears + head Vulkan: greedy idéntico a CPU. |
-| D — atención real | QSA ranking **bit-exacto**, sparse attention y KV cache cuantizada en Vulkan; greedy con caché idéntico en prompts 1/3/8/20. |
-| E — escala/contexto | Fixture escalado + contexto largo con wrap/crecimiento de KV; caracterización de rendimiento/memoria. GDN Vulkan solo reproducible con `head_vulkan=True`. |
-| F — checkpoint real | `Qwen4-35B-A3B-LookAtMyQuant-5.3-17.5GB` (20.6 GiB) cargado; **412 linears densos parcheados, 0 sin soporte**. Demo visible: 100 tokens coherentes (`17 × 23 = 391` con desglose correcto), **0.104 tok/s**. Fixes de persistencia (dense linear y descriptor sets KV) tras OOMs en los pasos 7 y 83. |
-| G — rendimiento | Experts routed a Vulkan + packing LM verdadero + head/densos persistentes: **0.331 tok/s** sostenido (40 tokens, IDs idénticos a Fase F en ese tramo), **3.2×** sobre Fase F. **Objetivo 1 tok/s NO alcanzado.** |
-| H — throughput GEMV | Split-K (LM+trellis) con heurística por forma, batching de experts por capa (1 submission GU + 1 DN), stages fusionados y rotaciones densas en GPU: **0.65 tok/s** sostenido (100 tokens, texto coherente; primera divergencia BF16 vs Fase F en el token 56, sin degradación). **Objetivo 1 tok/s aún NO alcanzado (~1.5×).** |
-| I — layout + overhead CPU | Layout de códigos transpuesto/coalescido en densos/head persistentes y experts GU: **0.757 tok/s** sostenido (100 tokens, primeros 40 IDs idénticos). Desglose CPU medido; rotaciones DN en GPU y fetch frío paralelo probados y revertidos (empeoraban el sostenido). **Objetivo 1 tok/s aún NO alcanzado (~1.3×).** |
-| J — exhaustivo de restantes | P1 shared-memory `x`: negativo (eliminado). P2 copias frías: neutro en sostenido (bench aislado −6% en miss; codec compartido revertido por seguridad, copia local Vulkan conservada). P3 GDN persistente sin readback: neutro (0.721 vs 0.712–0.757 CPU). Final consolidado: **0.675 tok/s** en la corrida de cierre (banda entre corridas 0.68–0.76 según temperatura). Sin mejora demostrable sobre Fase I. |
-| Auditoría integrada (post-J) | Correctitud QSA sin truncado (bitset SSBO + softmax online), atención residente sin readback de KV, writes KV agrupados, lifecycle de command buffers corregido, caché de pipelines y stats, posiciones explícitas, aislamiento multi-bridge, test de crecimiento real: **0.931 tok/s mediana (×3)** frente a 0.781 del baseline pre-auditoría (+19%, sin solape de rangos). IDs 100/100 idénticos al baseline. |
+| A — persistent engine | Buffers/descriptors/command buffers created once: **10–14×** per GEMV vs creating resources per call. Driver finding: a single active mapping per `VkDeviceMemory`. |
+| B — kernel coverage | Dense FP16/BF16, block-16 RHT, NVFP4 and the GDN recurrent step implemented and validated against NumPy references. |
+| C — first end-to-end run | Synthetic fixture with Vulkan linears + head: greedy identical to CPU. |
+| D — real attention | QSA ranking **bit-exact**, sparse attention and quantized KV cache on Vulkan; cached greedy identical for prompts 1/3/8/20. |
+| E — scale/long context | Scaled fixture + long context with KV wrap/growth; performance/memory characterization. Vulkan GDN reproducible only with `head_vulkan=True`. |
+| F — real checkpoint | `Qwen4-35B-A3B-LookAtMyQuant-5.3-17.5GB` (20.6 GiB) loaded; **412 dense linears patched, 0 unsupported**. Visible demo: 100 coherent tokens (`17 × 23 = 391` with correct breakdown), **0.104 tok/s**. Persistence fixes (dense linear and KV descriptor sets) after OOMs at steps 7 and 83. |
+| G — performance | Routed experts on Vulkan + true LM packing + persistent head/dense: **0.331 tok/s** sustained (40 tokens, IDs identical to Phase F over that span), **3.2×** over Phase F. **1 tok/s goal NOT reached.** |
+| H — GEMV throughput | Split-K (LM+trellis) with per-shape heuristic, per-layer expert batching (1 GU + 1 DN submission), fused stages and GPU dense rotations: **0.65 tok/s** sustained (100 tokens, coherent text; first BF16 divergence vs Phase F at token 56, no degradation). **1 tok/s goal still NOT reached (~1.5×).** |
+| I — layout + CPU overhead | Transposed/coalesced code layout on persistent dense/head and GU experts: **0.757 tok/s** sustained (100 tokens, first 40 IDs identical). CPU breakdown measured; GPU DN rotations and parallel cold fetch tested and reverted (they worsened sustained). **1 tok/s goal still NOT reached (~1.3×).** |
+| J — remaining opportunities exhausted | P1 shared-memory `x`: negative (removed). P2 cold copies: neutral sustained (isolated bench −6% on miss; shared-codec change reverted for safety, Vulkan-local copy elimination kept). P3 persistent GDN without readback: neutral (0.721 vs 0.712–0.757 CPU). Final consolidated: **0.675 tok/s** on the closing run (run-to-run band 0.68–0.76 by temperature). No demonstrable improvement over Phase I. |
+| Integrated audit (post-J) | QSA correctness without truncation (SSBO bitset + online softmax), resident attention without KV readback, batched KV writes, fixed command-buffer lifecycle, pipeline cache and stats, explicit positions, multi-bridge isolation, real growth test: **0.931 tok/s median (×3)** vs 0.781 pre-audit baseline (+19%, non-overlapping ranges). IDs 100/100 identical to baseline. |
 
-**Cobertura Vulkan actual (checkpoint real):** linears densos (412) ✅, LM head ✅ (persistente por bucket), experts routed ✅ con `moe_vulkan=True` (hot+cold, formatos `rtr*`), QSA ranking ✅, sparse attention ✅, KV cache q8_0 ✅. **Siguen en CPU por defecto:** recurrencia GDN (la variante Vulkan medida fue más lenta: 7.5 s/paso), router/top-k, PLE, embedding streaming, normas y el resto del control del modelo. Flags nuevos (`moe_vulkan`, `persistent_dense`) están **desactivados por defecto**; el packing LM verdadero y las correcciones de persistencia sí están siempre activos (sin cambio numérico).
+**Current Vulkan coverage (real checkpoint):** dense linears (412) ✅, LM head ✅ (persistent per bucket), routed experts ✅ with `moe_vulkan=True` (hot+cold, `rtr*` formats), QSA ranking ✅, sparse attention ✅, q8_0 KV cache ✅. **Still on CPU by default:** GDN recurrence (the measured Vulkan variant was slower: 7.5 s/step), router/top-k, PLE, streaming embedding, norms and the rest of model control. New flags (`moe_vulkan`, `persistent_dense`) are **off by default**; true LM packing and the persistence fixes are always on (no numerical change).
 
-**Rendimiento medido (decode, mismo prompt de la demo):**
+**Measured performance (decode, same demo prompt):**
 
-| Ruta | s/token | tok/s | Nota |
+| Path | s/token | tok/s | Note |
 |---|---:|---:|---|
-| CPU (referencia, `kv_mode=q8_0`) | ~18.4 | ~0.054 | Fase F, 8 pasos |
-| Vulkan Fase F (dense+head+attn, MoE en CPU) | 9.59 | 0.104 | 100 tokens sostenidos |
-| Vulkan Fase G (`+moe_vulkan+persistent_dense`) | 3.02 | 0.331 | 40 tokens sostenidos |
-| Vulkan Fase H (`+split-K+batch experts`) | 1.54 | 0.650 | 100 tokens sostenidos |
-| Vulkan Fase I (`+layout transpuesto`) | 1.32 | 0.757 | 100 tokens sostenidos |
-| Vulkan Fase J (consolidado final) | 1.48 | 0.675 | 100 tokens; banda J: 0.68–0.76 según temperatura |
-| Vulkan auditoría integrada (mediana ×3) | 1.074 | **0.931** | 100 tokens; baseline pre-auditoría mediana 1.280 s (0.781 tok/s) |
+| CPU (reference, `kv_mode=q8_0`) | ~18.4 | ~0.054 | Phase F, 8 steps |
+| Vulkan Phase F (dense+head+attn, MoE on CPU) | 9.59 | 0.104 | 100 sustained tokens |
+| Vulkan Phase G (`+moe_vulkan+persistent_dense`) | 3.02 | 0.331 | 40 sustained tokens |
+| Vulkan Phase H (`+split-K+expert batching`) | 1.54 | 0.650 | 100 sustained tokens |
+| Vulkan Phase I (`+transposed layout`) | 1.32 | 0.757 | 100 sustained tokens |
+| Vulkan Phase J (final consolidated) | 1.48 | 0.675 | 100 tokens; J band: 0.68–0.76 by temperature |
+| Vulkan integrated audit (median ×3) | 1.074 | **0.931** | 100 tokens; pre-audit baseline median 1.280 s (0.781 tok/s) |
 
-Perfil de un paso tras Fase G (3.28 s): MoE total 2.02 s (routed 1.74), GEMV Vulkan 2.05 s (solapado; ~1,042 llamadas, cómputo del shader fila-por-hilo en Borealis), GDN CPU 0.30 s, atención 0.31 s, head 0.07 s. Las lecturas cold de experts no son el cuello (0.14–0.29 s).
+Post-Phase-G single-step profile (3.28 s): MoE total 2.02 s (routed 1.74), Vulkan GEMV 2.05 s (overlapping; ~1,042 calls, row-per-thread shader compute on Borealis), CPU GDN 0.30 s, attention 0.31 s, head 0.07 s. Cold expert reads are not the bottleneck (0.14–0.29 s).
 
-**Corrección:** en fixture, greedy idéntico a CPU en todas las configuraciones probadas. En el checkpoint real, la igualdad token a token **no** está garantizada a largo plazo: Fase F midió divergencia en el token 4 de una generación sostenida sintética (también con atención en CPU), atribuida a sensibilidad de desempates BF16 tras 40 capas; la demo con prompt natural coincide en los primeros 40 tokens entre configuraciones F/G. **No se declara paridad completa ni compatibilidad total con el modelo objetivo.**
+**Correctness:** on the fixture, greedy identical to CPU in every configuration tried. On the real checkpoint, token-by-token equality is **not** guaranteed long-term: Phase F measured divergence at token 4 of a synthetic sustained generation (also with attention on CPU), attributed to BF16 tie sensitivity after 40 layers; the natural-language demo matches over the first 40 tokens across F/G configurations. **Full parity and complete compatibility with the target model are not claimed.**
 
-**Tests:** `tests/test_vulkan_backend.py` (16) + `tests/test_vulkan_integration.py` (8, incluye `test_vulkan_moe_and_persistent_dense_match_cpu`) + `Qwen4GroupRankingTest` (2) = **26 passed, 6 subtests passed**.
+**Tests:** `tests/test_vulkan_backend.py` + `tests/test_vulkan_integration.py` + `Qwen4GroupRankingTest` = **26 passed, 6 subtests passed** at Phase G close (later phases raised this; see audit section).
 
-**Bloqueos:** ninguno que requiera intervención del usuario. Quirks Borealis conocidos y rodeados: un solo mapping por asignación, segfault en `vkUnmapMemory` de asignaciones grandes, heap de 7.66 GiB sin subasignación con mappings simultáneos.
+**Blockers:** none requiring user intervention. Known, worked-around Borealis quirks: single mapping per allocation, `vkUnmapMemory` segfault on large mappings, 7.66 GiB heap without suballocation with simultaneous mappings.
 
-**Siguiente decisión (pendiente, sin cambios en curso):** elegir la estrategia para perfilar a fondo el runtime antes de seguir optimizando. El cuello medido es el cómputo de los shaders GEMV; las palancas candidatas se listan en la sección 12.
+**Next decision (pending, nothing in flight):** choose the strategy to profile the runtime thoroughly before optimizing further. The measured bottleneck is GEMV shader compute; candidate levers are listed in section 12.
 
 ---
 
@@ -64,14 +64,14 @@ Perfil de un paso tras Fase G (3.28 s): MoE total 2.02 s (routed 1.74), GEMV Vul
 | Block-16 RHT | `runtime_vulkan/shaders/block16_rht.comp`, `runtime_vulkan/extra.py::VulkanBlock16RHT` | **Executed and validated** | bit-exact vs `fwht_pow2_np` on 16-wide blocks |
 | NVFP4 GEMV | `runtime_vulkan/shaders/nvfp4_gemv.comp`, `runtime_vulkan/extra.py::VulkanNVFP4GEMV` | **Executed and validated** | E2M1 + E4M3 table + outer; input `s_blk` rotation applied by separate shader |
 | QSA group ranking | `runtime_vulkan/shaders/qsa_rank.comp`, `runtime_vulkan/qsa.py::VulkanQSARank` | **Executed and validated** | bit-exact vs `select_qsa_groups`, incl. 1-ULP ties and `-inf` masking |
-| Sparse attention (q8 KV) | `runtime_vulkan/shaders/qsa_attn.comp`, `runtime_vulkan/attention.py::VulkanQSAAttention` | **Executed and validated** | 1.79e-7 vs `qsa_attention_torch` |
+| Sparse attention (q8 KV) | `runtime_vulkan/shaders/qsa_attn_r.comp`, `runtime_vulkan/attention.py::VulkanQSAAttention` | **Executed and validated** | 1.79e-7 vs `qsa_attention_torch` (Phase D, via the since-replaced `qsa_attn.comp`) |
 | Quantized KV cache | `runtime_vulkan/shaders/kv_write.comp`, `runtime_vulkan/kvcache.py::VulkanKVCache` | **Executed and validated** | incremental prefill/decode writes, bit-exact codes |
-| Attention bridge | `runtime_vulkan/attn_flow.py` | **Executed and validated** | cached greedy identical to CPU for prompt lengths 1/3/8/20 and 40/60/100 with KV wrap/growth |
+| Attention bridge | `runtime_vulkan/attn_flow.py` | **Executed and validated** | cached greedy identical to CPU for prompt lengths 1/3/8/20 and 40/60/100 with KV growth |
 | RMSNorm Vulkan | `runtime_vulkan/shaders/rmsnorm.comp`, `runtime_vulkan/norm.py::VulkanRMSNorm` | **Executed and validated** | matches `(1+weight)` CPU form to <=4.8e-7; indexer migration candidate |
 | GDN recurrent step | `runtime_vulkan/shaders/gdn_step.comp`, `runtime_vulkan/gdn.py::VulkanGDNStep` | **Executed and validated** (standalone); experimental in full flow | delta rule over persistent `[HV,DK,DV]` state; conv/norm/out-proj still pending |
-| Committed validation tests | `tests/test_vulkan_backend.py` | **Executed and validated** | 16 tests, all passing |
+| Committed validation tests | `tests/test_vulkan_backend.py` | **Executed and validated** | 16 tests at creation, all passing (more added later) |
 
-Generated SPIR-V (`*.spv`) is a build artifact and is excluded via `.git/info/exclude`.
+Generated SPIR-V (`*.spv`) is a build artifact and is excluded via `.gitignore`.
 
 ---
 
@@ -128,7 +128,7 @@ Interpretation: the measured ~3.5 ms floor is dominated by per-call allocation/d
 ## 5. Known limitations
 
 1. **Integration is partial but now includes attention.** A real fixture model runs cached generation end-to-end with Vulkan linears, staged LM head, QSA ranking, sparse attention and quantized KV cache; greedy matches CPU for prompt lengths 1/3/8/20. The recurrent GDN path remains on CPU by default.
-2. **Cold experts con staging serie.** Con `moe_vulkan=True`, cada expert frío se lee con `ColdExpertBlobStore` (LRU 256 MB, router `stock` por defecto) y se staginga en el GEMV Vulkan por llamada. No hay pread paralelo ni prefetch; el coste de lectura medido es pequeño (0.14–0.50 s/paso) frente al cómputo, pero la ruta es serie y está ceñida por el lock de la cache.
+2. **Cold experts use serial staging.** With `moe_vulkan=True`, each cold expert is read with `ColdExpertBlobStore` (256 MB LRU, `stock` router by default) and staged into the Vulkan GEMV per call. There is no parallel pread or prefetch; the measured read cost is small (0.14–0.50 s/step) versus compute, but the path is serial and bound by the cache lock.
 3. **GDN is partial:** the delta-rule step has a Vulkan shader and a real-flow wrapper (`gdn_vulkan=True`), but conv and gated norm remain CPU; `out_proj` uses the patched packed linear. GDN is not enabled by default because it flips a BF16 near-tie in greedy decoding. QSA ranking, sparse attention and quantized KV cache are now on Vulkan and validated in the cached flow.
 4. **T=1 only.** FWHT shader supports n ≤ 4096 power-of-two; the 248,320-row LM head cannot use the current RHT-out path.
 5. **No output rotation for large m** without extending FWHT to arbitrary lengths (Paley/Kronecker path).
@@ -137,20 +137,20 @@ Interpretation: the measured ~3.5 ms floor is dominated by per-call allocation/d
 
 ---
 
-## 6. Fase A — consolidación del motor (nueva medición)
+## 6. Phase A — engine consolidation (new measurement)
 
-Driver finding: Borealis permite **un solo mapping activo por `VkDeviceMemory`**. Un probe con dos buffers subasignados a offsets 0 y 1 MiB sobre un mismo bloque devolvió `VK_ERROR_MEMORY_MAP_FAILED (-5)` para el segundo `vkMapMemory`. Por tanto no se usa subasignación con mappings simultáneos; se usa **persistencia de recursos** (un `VkDeviceMemory` por buffer, asignado una sola vez).
+Driver finding: Borealis allows **a single active mapping per `VkDeviceMemory`**. A probe with two suballocated buffers at offsets 0 and 1 MiB on the same block returned `VK_ERROR_MEMORY_MAP_FAILED (-5)` for the second `vkMapMemory`. Therefore simultaneous-mapping suballocation is not used; **resource persistence** is used instead (one `VkDeviceMemory` per buffer, allocated once).
 
-Implementado en `runtime_vulkan/persistent.py::PersistentPackedLinear`:
-- buffers, descriptores y command buffer creados **una vez**;
-- `x`/`y` mapeados persistentemente (buffers pequeños);
-- tres dispatches en un único command buffer con barreras explícitas de compute→compute;
-- un solo `vkQueueWaitIdle` por llamada, en vez de uno por operación;
-- sin `vkAllocateMemory`, `vkCreateDescriptorSet` ni `vkBeginCommandBuffer` por llamada.
+Implemented in `runtime_vulkan/persistent.py::PersistentPackedLinear`:
+- buffers, descriptors and command buffer created **once**;
+- `x`/`y` persistently mapped (small buffers);
+- three dispatches in a single command buffer with explicit compute→compute barriers;
+- a single `vkQueueWaitIdle` per call, instead of one per operation;
+- no `vkAllocateMemory`, `vkCreateDescriptorSet` or `vkBeginCommandBuffer` per call.
 
-Resultados (30 llamadas seguridad, mismos pesos y entradas que la referencia NumPy):
+Results (30 safety calls, same weights and inputs as the NumPy reference):
 
-| Formato | n | m | Persistente vs NumPy | Antes (por llamada) | Persistente | Speedup |
+| Format | n | m | Persistent vs NumPy | Before (per call) | Persistent | Speedup |
 |---|---:|---:|---:|---:|---:|---:|
 | rtr2 | 2048 | 64 | 1.07e-6 | 4.61 ms | 0.322 ms | **14.3×** |
 | rtr2p25 | 512 | 64 | 7.82e-7 | 3.48 ms | 0.343 ms | 10.2× |
@@ -158,144 +158,144 @@ Resultados (30 llamadas seguridad, mismos pesos y entradas que la referencia Num
 | lm8 | 2048 | 64 | 5.25e-6 | 4.04 ms | 0.279 ms | 14.5× |
 | lm6 | 512 | 64 | 1.07e-6 | 3.11 ms | 0.255 ms | 12.2× |
 
-Conclusión: la mayor parte del coste medido anteriormente era creación/destrucción de recursos, no cómputo. El objetivo de Fase A está cumplido.
+Conclusion: most of the previously measured cost was resource creation/destruction, not compute. The Phase A goal is met.
 
-## 7. Fase B — cobertura de operaciones (nueva medición)
+## 7. Phase B — operation coverage (new measurement)
 
-| Kernel | Referencia | Error máx | Resultado |
+| Kernel | Reference | Max error | Result |
 |---|---|---:|---|
 | Dense GEMV (m=128, n=2048) | `x @ W.T` NumPy | 6.44e-6 | PASS |
-| Block-16 RHT (n=2048) | `fwht_pow2_np` por bloques de 16 | **0** | PASS |
+| Block-16 RHT (n=2048) | `fwht_pow2_np` in 16-wide blocks | **0** | PASS |
 | NVFP4 GEMV (m=64, n=2048) | `formats.decode_nvfp4` (PyTorch CPU) + `xr @ W.T` | 6.20e-6 (rel 1.2e-6) | PASS |
-| GDN step (HV=32, DK=DV=128, 3 tokens) | bucle CPU delta-rule | salida 3.05e-5, estado 9.54e-6 | PASS |
+| GDN step (HV=32, DK=DV=128, 3 tokens) | CPU delta-rule loop | output 3.05e-5, state 9.54e-6 | PASS |
 
-Nota: el estado GDN es un SSBO persistente de 2 MiB; se mantiene mapeado tras la creación porque un segundo `vkMapMemory` sobre la misma asignación falla en Borealis (`VK_ERROR_MEMORY_MAP_FAILED`). El shader implementa exactamente `S*=decay; v_pred=Σ_dk S·k; δ=(v−v_pred)·β; S+=k⊗δ; out=Σ_dk S·q`. La convolución causal, normalización gates, `out_proj` y el prefill multi-token siguen pendientes.
+Note: the GDN state is a persistent 2 MiB SSBO; it stays mapped after creation because a second `vkMapMemory` on the same allocation fails on Borealis (`VK_ERROR_MEMORY_MAP_FAILED`). The shader implements exactly `S*=decay; v_pred=Σ_dk S·k; δ=(v−v_pred)·β; S+=k⊗δ; out=Σ_dk S·q`. Causal convolution, gate normalization, `out_proj` and multi-token prefill remain pending.
 
-## 8. Fase C — primer recorrido real de inferencia
+## 8. Phase C — first real inference pass
 
-Fixture: `_make_mini_qwen4_fixture` generado localmente en `/tmp` (V=256, H=64, 4 capas, 8 expertos). **No se descargaron pesos.** Dos instancias independientes de `Qwen4CUDAModel(device="cpu")`: una referencia, otra puenteada a Vulkan.
+Fixture: `_make_mini_qwen4_fixture` generated locally under `/tmp` (V=256, H=64, 4 layers, 8 experts). **No weights were downloaded.** Two independent `Qwen4CUDAModel(device="cpu")` instances: one reference, one bridged to Vulkan.
 
-`VulkanModelBridge` (`runtime_vulkan/integration.py`) parchea 43 `PackedQwen4Linear` reales con `PersistentPackedLinear` (rotaciones en orden Kronecker de CPU, GEMV en Vulkan). Opcionalmente:
-- `head_vulkan=True`: `VulkanLMHeadStaged` por buckets (error 4.47e-8 vs head CPU, fixture real);
-- `gdn_vulkan=True`: `make_vulkan_gdn` con `VulkanGDNStep` en el flujo real.
+`VulkanModelBridge` (`runtime_vulkan/integration.py`) patches 43 real `PackedQwen4Linear` modules with `PersistentPackedLinear` (CPU Kronecker-order rotations, GEMV on Vulkan). Optionally:
+- `head_vulkan=True`: `VulkanLMHeadStaged` by buckets (error 4.47e-8 vs CPU head, real fixture);
+- `gdn_vulkan=True`: `make_vulkan_gdn` with `VulkanGDNStep` in the real flow.
 
-Resultados ejecutados:
+Results:
 
-| Configuración | Logits (prompt 5 tokens) | Greedy 5 tokens vs CPU |
+| Configuration | Logits (5-token prompt) | Greedy 5 tokens vs CPU |
 |---|---:|---|
-| Linears Vulkan | 8.79e-3 | **idéntico** `[187,140,190,35,181]` |
-| Linears + LM head Vulkan | 8.79e-3 | **idéntico** |
-| + GDN Vulkan (experimental) | 7.81e-3 | diverge en el primer token (empate BF16: 187=1=0.32422) |
+| Vulkan linears | 8.79e-3 | **identical** `[187,140,190,35,181]` |
+| Linears + Vulkan LM head | 8.79e-3 | **identical** |
+| + Vulkan GDN (experimental) | 7.81e-3 | diverges on the first token (BF16 tie: 187=1=0.32422) |
 
-El GDN integrado coincide con CPU como submódulo (6.1e-5) y en logits (7.8e-3), pero el desempate greedy es sensible a ~2e-3; por eso **no está activado por defecto**. La ruta reproducible por defecto mantiene la recurrencia en CPU y ejecuta en Vulkan todos los linears empaquetados y el LM head.
+The integrated GDN matches CPU as a submodule (6.1e-5) and in logits (7.8e-3), but greedy tie-breaking is sensitive at ~2e-3; therefore it is **not enabled by default**. The default reproducible path keeps the recurrence on CPU and runs all packed linears and the LM head on Vulkan.
 
-Embeddings: `VulkanEmbedding` (gather de tabla densa) verificado **bit-exacto** contra NumPy. Integrable para el embedding denso fp16 del modelo objetivo; en el fixture mini el embedding es bucketado y sigue en CPU.
+Embeddings: `VulkanEmbedding` (dense-table gather) verified **bit-exact** against NumPy. Integrable for the target model's dense fp16 embedding; in the mini fixture the embedding is bucketed and stays on CPU.
 
-**No se declara integración end-to-end completa:** la atención/QSA y su KV cache siguen en CPU (el fixture usa atención dense en la capa 4), y no hay generación con cache real ni prefixes largos. Lo demostrado es una generación greedy reproducible sobre el fixture con línea real de modelo y comparación numérica de logits.
+**Complete end-to-end integration is not claimed:** attention/QSA and its KV cache remained on CPU (the fixture uses dense attention in layer 4), and there was no real-cache generation or long prefixes. What was demonstrated is reproducible greedy generation on the fixture with a real model line and numerical logit comparison.
 
-## 9. Fase D — QSA + KV cache y generación con caché real
+## 9. Phase D — QSA + KV cache and real-cache generation
 
-Componentes nuevos:
-- `VulkanQSARank` (`shaders/qsa_rank.comp`): ranking con bits FP32 exactos y `-inf` para grupos no elegibles; **bit-exacto** contra `select_qsa_groups` en los tres dtypes y en los casos de 1-ULP, prefijo incompleto, ancho vacío y ancho completo.
-- `VulkanQSAAttention` (`shaders/qsa_attn.comp`): sparse attention sobre KV q8, con dequant en shader; comparado contra `qsa_attention_torch`: error máx **1.79e-7**.
-- `VulkanKVCache` (`shaders/kv_write.comp`): escritura incremental q8_0 con códigos int8 y escalas fp16 en buffers persistentes. Prefill `[0,1,2,3]`, decode incremental `[8,9,10,11]` y wrap `[31,0]`: códigos **bit-exactos**, escalas a 1 ULP fp16 (1.53e-5).
-- `attn_flow.py`: puente real que redirige `attend` y `Qwen4Cache.write_kv` al backend Vulkan, manteniendo la ruta CPU como fallback.
+New components:
+- `VulkanQSARank` (`shaders/qsa_rank.comp`): ranking with exact FP32 bits and `-inf` for ineligible groups; **bit-exact** against `select_qsa_groups` in all three dtypes and in the 1-ULP, incomplete-prefix, empty-width and full-width cases.
+- `VulkanQSAAttention` (now `shaders/qsa_attn_r.comp`): sparse attention over q8 KV with in-shader dequant; compared against `qsa_attention_torch`: max error **1.79e-7**.
+- `VulkanKVCache` (`shaders/kv_write.comp`): incremental q8_0 writes with int8 codes and fp16 scales in persistent buffers. Prefill `[0,1,2,3]`, incremental decode `[8,9,10,11]` and wrap `[31,0]`: **bit-exact** codes, scales to 1 fp16 ULP (1.53e-5).
+- `attn_flow.py`: real bridge redirecting `attend` and `Qwen4Cache.write_kv` to the Vulkan backend, keeping the CPU path as fallback.
 
-Generación con caché real (fixture mini, `kv_mode=q8_0`, 40 layers→4, budget 16):
-- prompt lengths 1, 3, 8 y 20 (el último activa la ruta sparse porque `end > budget`) → **greedy idéntico a CPU en los cuatro casos**.
-- errores máximos de logits: 0.0222, 0.0344, 0.0038, 0.0027.
-- El fallo inicial de 0.45 en logits se debió a que la cache Vulkan se asignó con L=4 capas pero `attend` leía la capa 0 en vez de la capa 3; corregido con `_LAST_LAYER`.
+Real-cache generation (mini fixture, `kv_mode=q8_0`, 40 layers→4, budget 16):
+- prompt lengths 1, 3, 8 and 20 (the last activates the sparse path because `end > budget`) → **greedy identical to CPU in all four cases**.
+- max logit errors: 0.0222, 0.0344, 0.0038, 0.0027.
+- The initial 0.45 logit failure was because the Vulkan cache was allocated with L=4 layers but `attend` read layer 0 instead of layer 3; fixed with `_LAST_LAYER`.
 
-### GDN — investigación del desempate
-- Bajo `gdn_vulkan=True` el submódulo coincide con CPU (6.1e-5) y los logits con prompt largo 7.8e-3, pero el primer token greedy se invierte por un empate BF16 (187 y 1 empatan en 0.32422). Causa: reducción/acumulación no idéntica al sumar pequeñas diferencias de los linears puenteados sobre la recurrencia; no es un error del shader de estado (validado 9e-12 en 3 tokens).
-- Se probó igualar el orden RHT a Kronecker (`formats.rht_in/out` en CPU, GEMV en Vulkan), sin eliminar el vuelco.
-- **GDN sigue desactivado por defecto**; la recurrencia CPU es la ruta greedy reproducible.
+### GDN — tie-break investigation
+- With `gdn_vulkan=True` the submodule matches CPU (6.1e-5) and long-prompt logits are 7.8e-3, but the first greedy token flips due to a BF16 tie (187 and 1 tie at 0.32422). Cause: non-identical reduction/accumulation when adding the bridged linears' small differences over the recurrence; it is not a state-shader error (validated at 9e-12 over 3 tokens).
+- Matching the RHT order to Kronecker (`formats.rht_in/out` on CPU, GEMV on Vulkan) was tried, without removing the flip.
+- **GDN remains off by default**; the CPU recurrence is the reproducible greedy path.
 
-## 10. Fase E — escalado, contexto largo y caracterización
+## 10. Phase E — scaling, long context and characterization
 
-Todos los resultados de esta sección son **medidos** en el host (no estimaciones). Fixture pequeño = `H=64`; fixture escalado = `periodic=True` (`H=256`, `I=256`, mismas 4 capas), generado localmente.
+All results in this section are **measured** on the host (not estimates). Small fixture = `H=64`; scaled fixture = `periodic=True` (`H=256`, `I=256`, same 4 layers), generated locally.
 
-### Escalado del modelo
-| Config | Capas | H | Linears puenteados | Greedy con caché vs CPU | Error máx logits |
+### Model scaling
+| Config | Layers | H | Bridged linears | Cached greedy vs CPU | Max logit error |
 |---|---:|---:|---:|---|---:|
-| small | 4 | 64 | 43 | idéntico | 0.021–0.034 |
-| periodic | 4 | 256 | 43 | idéntico | 0.0212 |
+| small | 4 | 64 | 43 | identical | 0.021–0.034 |
+| periodic | 4 | 256 | 43 | identical | 0.0212 |
 
-No se escalaron capas/vocabulario simultáneamente: el fixture builder fija 4 capas y V=256, por lo que el único eje cambiado fue `H` (y el ancho de expertos). Ninguna configuración requirió fallback; las dos ejecutaron completamente.
+Layers/vocabulary were not scaled simultaneously: the fixture builder fixes 4 layers and V=256, so the only changed axis was `H` (and expert width). No configuration required fallback; both ran completely.
 
-### Contexto largo y KV cache
-| cap | prompt | pasos | max_pos | Greedy idéntico | Error máx logits |
+### Long context and KV cache
+| cap | prompt | steps | max_pos | Greedy identical | Max logit error |
 |---:|---:|---:|---:|---|---:|
-| 32 | 40 | 10 | 50 | sí | 0.00318 |
-| 64 | 60 | 20 | 80 | sí | 0.00310 |
-| 128 | 100 | 10 | 110 | sí | 0.00306 |
+| 32 | 40 | 10 | 50 | yes | 0.00318 |
+| 64 | 60 | 20 | 80 | yes | 0.00310 |
+| 128 | 100 | 10 | 110 | yes | 0.00306 |
 
-Hallazgos y correcciones:
--La atención Vulkan necesitaba indexar la cache por `tok % N`; sin eso fallaba al hacer wrap.
-- `VulkanKVCache.grow()` copia los buffers antiguos a una nueva capacidad usando `vkCmdCopyBuffer`; sin crecimiento, la configuración cap=64/max_pos=80 divergía (0.88 de error).
-- El pool de descriptores se amplió a 4096 sets; con 256 agotaba al escribir ~110 posiciones.
-- Se validaron escrituras en el layer 3 (full-attention) y ausencia de mezcla entre capas (comparación directa de buffers CPU vs Vulkan: códigos bit-exactos).
+Findings and fixes:
+- Vulkan attention needed to index the cache by `tok % N`; without it, wrap failed.
+- `VulkanKVCache.grow()` copies old buffers to a new capacity using `vkCmdCopyBuffer`; without growth, the cap=64/max_pos=80 configuration diverged (0.88 error).
+- The descriptor pool was enlarged to 4096 sets; with 256 it exhausted after writing ~110 positions.
+- Writes in layer 3 (full-attention) and absence of cross-layer mixing were validated (direct CPU vs Vulkan buffer comparison: bit-exact codes).
 
-### Rendimiento (warm-up + 10–20 repeticiones, media/mediana/desviación)
-| Config | Prefill CPU | Prefill Vulkan | Decode CPU | Decode Vulkan |
+### Performance (warm-up + 10–20 repetitions, mean/median/deviation)
+| Config | CPU prefill | Vulkan prefill | CPU decode | Vulkan decode |
 |---|---:|---:|---:|---:|
 | small | 50.9 ms (σ 14.9) | 60.4 ms (σ 9.0) | 62.0 ms (σ 14.8) | 70.8 ms (σ 6.4) |
 | periodic | 150.7 ms (σ 30.5) | **114.3 ms (σ 9.9)** | 143.1 ms (σ 28.6) | **101.7 ms (σ 12.4)** |
 
-- GEMV con un `vkQueueWaitIdle` por llamada: small 2.02 ms, periodic 3.11 ms (media). El camino persistente Agrupa 3 dispatches con barreras y **un solo wait** por linear; la siguiente optimización es reducir ese wait mediante fences/timeline semaphores, conservando la ruta validada.
-- En `small`, el bridge Vulkan es más lento que CPU (overhead de Python + sincronización); en `periodic`, ya es más rápido. El resultado no se generaliza al modelo objetivo.
+- GEMV with one `vkQueueWaitIdle` per call: small 2.02 ms, periodic 3.11 ms (mean). The persistent path groups 3 dispatches with barriers and **a single wait** per linear; the next optimization is reducing that wait via fences/timeline semaphores, keeping the validated path.
+- In `small`, the Vulkan bridge is slower than CPU (Python + synchronization overhead); in `periodic`, it is already faster. The result does not generalize to the target model.
 
-### Memoria Vulkan instrumentada
-| Config | Buffers persistentes Vulkan | KV cache (4 capas × 2 heads × 128 × D) |
+### Instrumented Vulkan memory
+| Config | Persistent Vulkan buffers | KV cache (4 layers × 2 heads × 128 × D) |
 |---|---:|---:|
 | small | 16,659,456 B (15.9 MiB) | 1,048,576 B (1 MiB) |
 | periodic | 15,423,440 B (14.7 MiB) | 1,048,576 B (1 MiB) |
 
-Incluye pesos de linears, staging, buffers de atención y cache. No incluye el heap del driver ni page cache. El límite práctico no se alcanzó en estas configuraciones.
+Includes linear weights, staging, attention buffers and cache. Excludes driver heap and page cache. The practical limit was not reached in these configurations.
 
-### Dependencia CPU del indexer/compression
-Coste medido por operación en el layer full-attention del fixture (media de 30 llamadas): `F.linear(idx_qk)` **0.575 ms**, `qwen4_rms_norm(iq)` 0.024 ms, compress `mean + rms_norm` 0.019 ms, `write_kv` CPU 0.055 ms. El proyecto depende aún de: `idx_qk` (GEMM denso bf16), `_apply_partial_rope`, `mean` de grupos, `qsa_k_raw/cmp` y el estado de compress en CPU. Se implementó y validó `VulkanRMSNorm` (error ≤ 4.8e-7 para D=64/128/256, forma `(1+weight)`), candidato a migrar `idx_q_norm`/`idx_k_norm`. La ruta integrada mantiene compression/indexer en CPU para no perder equivalencia del ranking; el movimiento de `idx_qk` a `VulkanDenseGEMV` queda pendiente.
+### CPU dependency of indexer/compression
+Cost measured per operation in the fixture's full-attention layer (mean of 30 calls): `F.linear(idx_qk)` **0.575 ms**, `qwen4_rms_norm(iq)` 0.024 ms, compress `mean + rms_norm` 0.019 ms, CPU `write_kv` 0.055 ms. The project still depends on: `idx_qk` (dense bf16 GEMM), `_apply_partial_rope`, group `mean`, `qsa_k_raw/cmp` and compress state on CPU. `VulkanRMSNorm` was implemented and validated (error ≤ 4.8e-7 for D=64/128/256, `(1+weight)` form), a candidate to migrate `idx_q_norm`/`idx_k_norm`. The integrated path keeps compression/indexer on CPU to preserve ranking equivalence; moving `idx_qk` to `VulkanDenseGEMV` remains pending.
 
-### GDN (actualización)
-Con el bridge actual (`head_vulkan=True`) y las correcciones de orden RHT, GDN pasa greedy en: sin caché `[187,140,190,35,181]`, con caché en prompt 1/3/8/20, y en el fixture escalado. Error máx logits sin GDN 0.0088, con GDN 0.0080; margen top1-top2 CPU 0.00586 → con GDN 0.00099. **Pero** con `head_vulkan=False` el mismo GDN vuelve a invertir el primer token (`[1,89,15,33]`). Por tanto **no se activa por defecto**: la paridad no es independiente de la configuración del head. Se mantiene CPU como ruta por defecto y `gdn_vulkan=True` como opción validada solo con head Vulkan.
+### GDN (update)
+With the current bridge (`head_vulkan=True`) and the RHT-order fixes, GDN passes greedy in: no-cache `[187,140,190,35,181]`, cached at prompts 1/3/8/20, and on the scaled fixture. Max logit error without GDN 0.0088, with GDN 0.0080; CPU top1-top2 margin 0.00586 → with GDN 0.00099. **But** with `head_vulkan=False` the same GDN flips the first token again (`[1,89,15,33]`). Therefore it is **not enabled by default**: parity is not independent of head configuration. CPU remains the default path and `gdn_vulkan=True` a validated option only with the Vulkan head.
 
-### Regresiones y límites
-- Regresión detectada y corregida: indexación absoluta vs circular en atención; crecimiento de cache; agotamiento del pool de descriptores.
-- Límite encontrado: sin `head_vulkan=True`, GDN no es reproducible.
-- Alternativa probada: RHT Kronecker en CPU + GEMV Vulkan (parcial); el vuelco desaparece solo con head Vulkan.
-- No se escalaron capas ni vocabulario: el generador de fixture los fija. Requiere un fixture constructor parametrizado nuevo (pendiente).
+### Regressions and limits
+- Regression detected and fixed: absolute vs circular indexing in attention; cache growth; descriptor-pool exhaustion.
+- Limit found: without `head_vulkan=True`, GDN is not reproducible.
+- Alternative tried: Kronecker RHT on CPU + GEMV on Vulkan (partial); the flip disappears only with the Vulkan head.
+- Layers and vocabulary were not scaled: the fixture generator fixes them. Requires a new parameterized fixture constructor (pending).
 
-## 11. Fase F — checkpoint real (medido, no estimado)
+## 11. Phase F — real checkpoint (measured, not estimated)
 
-**Checkpoint:** `shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-5.3-17.5GB`, descargado íntegramente en `.real_model/` (21 GB, excluido de git). Incluye 40 `layer_XX_packed.safetensors`, 40 `layer_XX_cold.bin`, `embed_packed.safetensors`, `head_packed.safetensors`, `luts.safetensors`, `steering.safetensors`, `ple_ngram.bin` y todo el tokenizer/metadata. `git status` no muestra el checkpoint.
+**Checkpoint:** `shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-5.3-17.5GB`, downloaded in full into `.real_model/` (21 GB, excluded from git). Includes 40 `layer_XX_packed.safetensors`, 40 `layer_XX_cold.bin`, `embed_packed.safetensors`, `head_packed.safetensors`, `luts.safetensors`, `steering.safetensors`, `ple_ngram.bin` and the full tokenizer/metadata. `git status` does not show the checkpoint.
 
-**Carga CPU:** `Qwen4CUDAModel(.real_model, device="cpu", kv_mode="q8_0")` carga en ~0.5–0.8 s. Referencia con prompt `[100,200,300]`, 3 pasos: tokens `[220,16,16]`.
+**CPU load:** `Qwen4CUDAModel(.real_model, device="cpu", kv_mode="q8_0")` loads in ~0.5–0.8 s. Reference with prompt `[100,200,300]`, 3 steps: tokens `[220,16,16]`.
 
-**Bridge progresivo:** 412 `PackedQwen4Linear` reales puenteados, 0 unsupported; se cambió de un buffer por linear a **motores por `(fmt,n,wpr)` con buffers reutilizables** y `update_weights()` para no agotar el heap; LM head usa staging por bloques de 8192 filas y LUT globales del checkpoint. Con esto el bridge se construye en ~1.5 s y el heap Vulkan queda en **1.88 GiB**.
+**Progressive bridge:** 412 real `PackedQwen4Linear` bridged, 0 unsupported; changed from one buffer per linear to **engines per `(fmt,n,wpr)` with reusable buffers** and `update_weights()` to avoid heap exhaustion; the LM head uses 8192-row block staging and the checkpoint's global LUTs. With this, the bridge builds in ~1.5 s and the Vulkan heap sits at **1.88 GiB**.
 
-**Primera generación real (parcialmente Vulkan):** mismos 3 tokens que CPU `[220,16,16]`, con linears + LM head + QSA ranking + sparse attention + KV cache Vulkan. Logits: error máx 1.30 sobre escala de logits ~10. Tiempo CPU 112 s vs Vulkan 64 s para la misma generación.
+**First real generation (partially Vulkan):** same 3 tokens as CPU `[220,16,16]`, with Vulkan linears + LM head + QSA ranking + sparse attention + KV cache. Logits: max error 1.30 on a ~10 logit scale. CPU time 112 s vs Vulkan 64 s for the same generation.
 
-**Aislamiento de divergencias (medido):**
-- Un solo token con caché fresca: linears+head 0.095, + atención/KV 0.112 (argmax idéntico).
-- Tras prompt de 3 tokens: linears+head 1.39, + atención/KV 1.04; aquí la atención Vulkan cambia el argmax (80→126) en ese punto, aunque la generación completa de 3 pasos vuelve a coincidir.
-- Error por linear real: ≤3.1e-5 (rtr4, m=8192); head real: 0.028. Kahan summation en GEMV no cambió los resultados, descartando la acumulación del shader como causa principal.
-- **Generación sostenida (6 tokens):** divergencia en el token 4 (`15` CPU vs `19` Vulkan). Ocurre **también con atención/KV en CPU**, por lo que no es atribuible a QSA/KV: es sensibilidad a desempates BF16 tras 40 capas.
+**Divergence isolation (measured):**
+- Single token with fresh cache: linears+head 0.095, + attention/KV 0.112 (identical argmax).
+- After a 3-token prompt: linears+head 1.39, + attention/KV 1.04; here Vulkan attention changes the argmax (80→126) at that point, although the full 3-step generation matches again.
+- Per-linear real error: ≤3.1e-5 (rtr4, m=8192); real head: 0.028. Kahan summation in the GEMV changed nothing, ruling out shader accumulation as the main cause.
+- **Sustained generation (6 tokens):** divergence at token 4 (`15` CPU vs `19` Vulkan). It also occurs **with attention/KV on CPU**, so it is not attributable to QSA/KV: it is BF16 tie sensitivity after 40 layers.
 
-**Rendimiento real (8 pasos, media):** CPU 18.4 s/paso, Vulkan 10.8 s/paso → **1.7×**. Vulkan heap instrumentado 1,971,548,368 B (1880 MiB). Sin modificar driver ni sistema.
+**Real performance (8 steps, mean):** CPU 18.4 s/step, Vulkan 10.8 s/step → **1.7×**. Instrumented Vulkan heap 1,971,548,368 B (1880 MiB). No driver or system changes.
 
-**GDN con pesos reales:** configuración experimental `gdn_vulkan=True` + `head_vulkan=True`, prompt `[100,200]`, 2 pasos → tokens `[220,220]` idénticos a CPU (logits errs 2.75 y 1.02). Se mantiene como experimental; la dependencia con `head_vulkan` documentada en Fase E sigue vigente.
+**GDN with real weights:** experimental configuration `gdn_vulkan=True` + `head_vulkan=True`, prompt `[100,200]`, 2 steps → tokens `[220,220]` identical to CPU (logit errs 2.75 and 1.02). It remains experimental; the `head_vulkan` dependency documented in Phase E still holds.
 
-**Estado honesto:** checkpoint cargado ✅; inferencia parcialmente Vulkan ✅; generación con atención y KV cache Vulkan ✅ para 3 pasos; **generación completa reproducible ❌** (divergencia en el paso 4); rendimiento medido con pesos reales ✅. **No se declara compatibilidad completa con el modelo objetivo.**
+**Honest status:** checkpoint loaded ✅; partially-Vulkan inference ✅; generation with Vulkan attention and KV cache ✅ for 3 steps; **full reproducible generation ❌** (divergence at step 4); performance measured with real weights ✅. **Complete compatibility with the target model is not claimed.**
 
-### Corrección añadida para la demo de texto visible (posterior a la medición Fase F)
+### Fix added for the visible-text demo (after the Phase F measurement)
 
-Al extender la generación a 100 tokens con chat template real apareció `VK_ERROR_OUT_OF_DEVICE_MEMORY` en el paso 7: `VulkanDenseLinear` (usado por linears densos reales y por el bucket `fp16` del LM head) creaba buffers y descriptor set **en cada llamada**. Se hizo persistente en `runtime_vulkan/integration.py` (buffers de peso/x/y/params, descriptor y command buffer creados una vez, `write_buffer` reutilizado) y se adaptó el bucket `fp16` de `runtime_vulkan/head.py` para usar esa instancia persistente. No camb kernels ni pesos; la regeneración de la suite da **25 passed, 6 subtests passed**. Apareció además `VK_ERROR_OUT_OF_POOL_MEMORY` en el paso 83: `VulkanKVCache.write` creaba dos descriptor sets y tres buffers por cabeza KV en **cada escritura**, agotando el pool de 4096 sets. Se hicieron persistentes por `(layer, kv_head)` en `runtime_vulkan/kvcache.py`, con reconstrucción tras `grow()`; prueba de estrés de 2000 escrituras sin error. Los resultados numéricos de Fase F anteriores a estas correcciones se conservan como medición histórica; la demo visible usa ya el código corregido.
+Extending generation to 100 tokens with the real chat template hit `VK_ERROR_OUT_OF_DEVICE_MEMORY` at step 7: `VulkanDenseLinear` (used by real dense linears and the LM head's `fp16` bucket) created buffers and a descriptor set **on every call**. It was made persistent in `runtime_vulkan/integration.py` (weight/x/y/params buffers, descriptor and command buffer created once, reused `write_buffer`) and the `fp16` bucket of `runtime_vulkan/head.py` was adapted to use that persistent instance. No kernels or weights changed; the regenerated suite gives **25 passed, 6 subtests passed**. `VK_ERROR_OUT_OF_POOL_MEMORY` also appeared at step 83: `VulkanKVCache.write` created two descriptor sets and three buffers per KV head on **every write**, exhausting the 4096-set pool. They were made persistent per `(layer, kv_head)` in `runtime_vulkan/kvcache.py`, with rebuild after `grow()`; a 2000-write stress test passes without error. The Phase F numerical results before these fixes remain as historical measurements; the visible demo already uses the corrected code.
 
-### Demo de texto visible (checkpoint real, después de las correcciones)
+### Visible-text demo (real checkpoint, after the fixes)
 
-Harness: `/tmp/opencode/dev_real_text.py`. Reutiliza exactamente el recorrido greedy de Fase F: `Qwen4CUDAModel(.real_model, device="cpu", kv_mode="q8_0")`, `VulkanModelBridge(head_vulkan=True, gdn_vulkan=False)`, `bind_cache(max_seq=256)` + `install_attention_bridge`, prefill token a token del prompt del chat template y decode incremental con `argmax`; sin sampling/temperature/top-p. Prompt: `What is 17 times 23?` codificado con `apply_chat_template(add_generation_prompt=True)` → 32 IDs (`<|im_start|>system ... <|im_start|>assistant<think>`). EOS de `generation_config.json`: `{248046, 248044}`.
+Harness: `/tmp/opencode/dev_real_text.py`. It reuses exactly the Phase F greedy path: `Qwen4CUDAModel(.real_model, device="cpu", kv_mode="q8_0")`, `VulkanModelBridge(head_vulkan=True, gdn_vulkan=False)`, `bind_cache(max_seq=256)` + `install_attention_bridge`, token-by-token prefill of the chat-template prompt and incremental decode with `argmax`; no sampling/temperature/top-p. Prompt: `What is 17 times 23?` encoded with `apply_chat_template(add_generation_prompt=True)` → 32 IDs (`<|im_start|>system ... <|im_start|>assistant<think>`). EOS from `generation_config.json`: `{248046, 248044}`.
 
-**Resultado Vulkan:** 100 tokens nuevos, 9.59 s/paso, 959 s total, **sin EOS** (terminó por límite de `MAX_NEW=100`). Texto decodificado:
+**Vulkan result:** 100 new tokens, 9.59 s/step, 959 s total, **no EOS** (stopped at the `MAX_NEW=100` limit). Decoded text:
 
 ```
 17 × 23 = 391.
@@ -307,56 +307,56 @@ Here's the breakdown:
 - 17 × 3 = 51
 ```
 
-Evaluación: lenguaje reconocible, gramática correcta, aritmética correcta (17×23=391), cierre explícito de `</think>` y formato Markdown coherente. No hay gibberish ni tokens especiales inválidos. Sí se observa repetición parcial del cálculo (`17 × 23` reaparece varias veces), esperable en una respuesta de razonamiento greedy, pero no patológica en este tramo. La comparación CPU se ejecuta por separado con el mismo harness (`/tmp/opencode/dev_real_text_cpu.py 100`).
+Assessment: recognizable language, correct grammar, correct arithmetic (17×23=391), explicit `</think>` closure and coherent Markdown formatting. No gibberish or invalid special tokens. Partial repetition of the calculation is observed (`17 × 23` reappears several times), expected in a greedy reasoning response but not pathological over this span. The CPU comparison runs separately with the same harness (`/tmp/opencode/dev_real_text_cpu.py 100`).
 
-### Fase G — rendimiento: MoE en Vulkan, packing LM verdadero y persistencia
+### Phase G — performance: MoE on Vulkan, true LM packing and persistence
 
-Objetivo aprobado por el usuario: acercarse a **1 tok/s** (0.104 tok/s en Fase F). Perfil de un paso T=1 antes de optimizar: MoE routed CPU **5.67 s** (320 experts; lecturas cold solo 0.50 s), GDN CPU 1.88 s, copia de pesos `update_weights` **2.22 s**. Es decir, el cuello no era el SSD sino decodificar experts en CPU y re-copiar pesos densos por token.
+User-approved goal: approach **1 tok/s** (0.104 tok/s in Phase F). Single-step T=1 profile before optimizing: routed MoE on CPU **5.67 s** (320 experts; cold reads only 0.50 s), CPU GDN 1.88 s, `update_weights` weight copies **2.22 s**. That is, the bottleneck was not the SSD but decoding experts on CPU and re-copying dense weights every token.
 
-Cambios (flags nuevos, desactivados por defecto salvo el packing LM):
+Changes (new flags, off by default except LM packing):
 
-1. **Experts routed en Vulkan** (`runtime_vulkan/moe.py::VulkanMoEExperts`, flag `moe_vulkan=True`): replica `_run_one_expert` para formatos `rtr*` (hot y cold) con GEMV trellis persistentes compartidos por `(fmt,m,n)`; rotaciones RHT en CPU como en el bridge denso. Error por experto vs CPU ≈ 1–4e-3 (1 ULP BF16). Paso completo: 9.65 s → 5.97 s.
-2. **Packing LM verdadero** (`pack_lm_for_vulkan` + `lm_gemv.comp`): lm8/lm6/lm4 ahora se empaquetan a ancho de bit real en `uint32` (antes cada byte almacenado ocupaba un `uint32` completo). Bytes copiados por token ≈4× menos en lm6/lm8; `update_weights` 1.44 s → 0.62 s. Sin cambio numérico (suite verde; tokens idénticos).
-3. **Head persistente por bucket** (`head.py`): un engine por bucket con pesos subidos una vez (~0.46 GiB en el checkpoint real), sin staging por bloques por token. Head: 0.72 s → 0.07 s por paso.
-4. **Densos persistentes por linear** (flag `persistent_dense=True`): cada `PackedQwen4Linear` sube sus pesos una vez; viable en heap gracias al packing verdadero (~1.3 GiB). `update_weights` residual (solo experts) 0.15 s.
+1. **Routed experts on Vulkan** (`runtime_vulkan/moe.py::VulkanMoEExperts`, flag `moe_vulkan=True`): replicates `_run_one_expert` for `rtr*` formats (hot and cold) with persistent trellis GEMVs shared per `(fmt,m,n)`; RHT rotations on CPU as in the dense bridge. Per-expert error vs CPU ≈ 1–4e-3 (1 BF16 ULP). Full step: 9.65 s → 5.97 s.
+2. **True LM packing** (`pack_lm_for_vulkan` + `lm_gemv.comp`): lm8/lm6/lm4 are now packed at native bit width into `uint32` (previously every stored byte occupied a full `uint32`). Copied bytes per token ≈4× fewer for lm6/lm8; `update_weights` 1.44 s → 0.62 s. No numerical change (suite green; identical tokens).
+3. **Persistent head per bucket** (`head.py`): one engine per bucket with weights uploaded once (~0.46 GiB on the real checkpoint), no per-token block staging. Head: 0.72 s → 0.07 s per step.
+4. **Persistent dense per linear** (flag `persistent_dense=True`): each `PackedQwen4Linear` uploads its weights once; viable in heap thanks to true packing (~1.3 GiB). Residual `update_weights` (experts only) 0.15 s.
 
-Medido con generación sostenida (mismo prompt de la demo, configuración `head_vulkan+moe_vulkan+persistent_dense`, atención/KV Vulkan, GDN CPU): **40 tokens, 3.02 s/token = 0.331 tok/s** (Fase F: 9.59 s/token = 0.104 tok/s; **3.2×**). IDs generados **idénticos** a la demo Fase F en los primeros 40 tokens; texto coherente (`17 × 23 = 391...`). GDN Vulkan probado en esta configuración: más lento (7.5 s/paso), se mantiene desactivado. El batching de GEMVs por submission apenas ahorró ~13% en microbench (el cuello es cómputo del shader fila-por-hilo en Borealis, no el submit), por lo que no se adoptó.
+Measured with sustained generation (same demo prompt, `head_vulkan+moe_vulkan+persistent_dense` configuration, Vulkan attention/KV, CPU GDN): **40 tokens, 3.02 s/token = 0.331 tok/s** (Phase F: 9.59 s/token = 0.104 tok/s; **3.2×**). Generated IDs **identical** to the Phase F demo over the first 40 tokens; coherent text (`17 × 23 = 391...`). Vulkan GDN tested in this configuration: slower (7.5 s/step), kept disabled. Per-submission GEMV batching saved only ~13% in microbenchmark (the bottleneck is row-per-thread shader compute on Borealis, not submission), so it was not adopted there.
 
-**Objetivo 1 tok/s NO alcanzado** (quedamos a ~3×). Bloqueo principal identificado: throughput de cómputo de los GEMV trellis/LM bajo Borealis (~1,000 GEMV/token a ~2 ms). Siguiente palanca técnica: GEMV split-K (varias threads por fila) y/o fusión por stages. Suite: **26 passed, 6 subtests passed** (incluye `test_vulkan_moe_and_persistent_dense_match_cpu`).
+**1 tok/s goal NOT reached** (~3× away). Main identified blocker: trellis/LM GEMV compute throughput on Borealis (~1,000 GEMVs/token at ~2 ms). Next technical levers: split-K GEMV (multiple threads per row) and/or stage fusion. Suite: **26 passed, 6 subtests passed** (includes `test_vulkan_moe_and_persistent_dense_match_cpu`).
 
-### Fase H — throughput del GEMV: split-K, batching por capa y rotaciones GPU
+### Phase H — GEMV throughput: split-K, per-layer batching and GPU rotations
 
-**Perfil por formato (paso real, antes de H):** el coste por llamada crece con `n` (pasos secuenciales por hilo) y apenas con `m`. Extremes: `rtr5 m=256,n=8192` a 7.14 ms/llamada (40 llamadas, 0.29 s); experts GU `m=1024,n=2048` a ~2.5 ms; DN `m=2048,n=512` a ~1.0–1.2 ms. Suma GEMV ≈2.14 s de 3.73 s.
+**Per-format profile (real step, before H):** cost per call grows with `n` (sequential steps per thread) and barely with `m`. Extremes: `rtr5 m=256,n=8192` at 7.14 ms/call (40 calls, 0.29 s); GU experts `m=1024,n=2048` at ~2.5 ms; DN `m=2048,n=512` at ~1.0–1.2 ms. GEMV sum ≈2.14 s of 3.73 s.
 
-**Clave de diseño (sin aproximaciones):** en los formatos `rtr*` periódicos el estado de cada columna se extrae directamente del stream (`bit_off[j]`, offsets independientes de los datos; ver `decode_trellis_np`). No hay recurrencia al decodificar, así que split-K aplica igual que en LM: cada hilo procesa un chunk de columnas y escribe una suma parcial; una segunda pasada reduce en orden fijo. El kernel anterior queda como fallback (`splitk=1`).
+**Design key (no approximations):** in periodic `rtr*` formats each column's state is extracted directly from the stream (`bit_off[j]`, data-independent offsets; see `decode_trellis_np`). There is no recurrence at decode time, so split-K applies exactly as in LM: each thread processes a column chunk and writes a partial sum; a second pass reduces in fixed order. The previous kernel remains as fallback (`splitk=1`).
 
-**Implementación:**
-- Shaders nuevos `lm_gemv_splitk.comp`, `trellis_gemv_splitk.comp`, `splitk_reduce.comp` (parámetro `LS` para tamaño de workgroup; compilación vía `gemv.py`). `PersistentPackedLinear(splitk=..., local_size=...)` con buffers de parciales y doble dispatch en el mismo command buffer; reducción determinista.
-- Heurística `splitk_for(fmt,m,n)` desde microbenchmarks en el dispositivo real: objetivo ~16k hilos, chunk ≥32. Medido: `rtr5 256×8192` 4.49→0.75 ms (sk16, **6×**), experts GU ~2.1×, DN ~1.5×; en `m=8192` satura y se mantiene sk1–2. Workgroup 256 probado y **descartado** (sostenido 0.442 vs 0.463 tok/s con 64).
-- **Batching de experts por capa** (`VulkanMoEExperts.call_batched`, parchea `PackedQwen4MoE.__call__` solo para `N=1`): los 8 experts de un token comparten una submission GU y otra DN con lane-engines compartidos globalmente; lecturas cold en serie (el fetch paralelo propio midió peor: 0.598 vs 0.640 tok/s, revertido). Caché cold 2048 MB tampoco ayudó (0.449).
-- **Stages fusionados** (`FusedPackedStage` con engines propios): una submission por stage; efecto medido ~+1% (neutro, se conserva).
-- **Rotaciones RHT densas en GPU** dentro del mismo submission para engines persistentes con `n,m` potencia de dos ≤4096 (FWHT); el resto sigue en CPU. +5.6% sostenido.
+**Implementation:**
+- New shaders `lm_gemv_splitk.comp`, `trellis_gemv_splitk.comp`, `splitk_reduce.comp` (`LS` parameter for workgroup size; compilation via `gemv.py`). `PersistentPackedLinear(splitk=..., local_size=...)` with partial buffers and double dispatch in the same command buffer; deterministic reduction.
+- `splitk_for(fmt,m,n)` heuristic from real-device microbenchmarks: target ~16k threads, chunk ≥32. Measured: `rtr5 256×8192` 4.49→0.75 ms (sk16, **6×**), GU experts ~2.1×, DN ~1.5×; at `m=8192` it saturates and sk1–2 is kept. Workgroup 256 tried and **discarded** (sustained 0.442 vs 0.463 tok/s with 64).
+- **Per-layer expert batching** (`VulkanMoEExperts.call_batched`, patches `PackedQwen4MoE.__call__` only for `N=1`): a token's 8 experts share one GU and one DN submission with globally shared lane engines; cold reads serial (own parallel fetch measured worse: 0.598 vs 0.640 tok/s, reverted). A 2048 MB cold cache did not help either (0.449).
+- **Fused stages** (`FusedPackedStage` with own engines): one submission per stage; measured effect ~+1% (neutral, kept).
+- **Dense RHT rotations on GPU** inside the same submission for persistent engines with power-of-two `n,m` ≤4096 (FWHT); the rest stays on CPU. +5.6% sustained.
 
-**Medición decisiva (sostenido, mismo prompt `What is 17 times 23?`, config Fase G + H):**
+**Decisive measurement (sustained, same prompt `What is 17 times 23?`, Phase G + H config):**
 
-| Etapa | s/token | tok/s |
+| Stage | s/token | tok/s |
 |---|---:|---:|
-| Fase F | 9.59 | 0.104 |
-| Fase G | 3.02 | 0.331 |
-| Fase H (40 tokens) | 1.47 | 0.681 |
-| **Fase H (100 tokens)** | **1.54** | **0.650** |
+| Phase F | 9.59 | 0.104 |
+| Phase G | 3.02 | 0.331 |
+| Phase H (40 tokens) | 1.47 | 0.681 |
+| **Phase H (100 tokens)** | **1.54** | **0.650** |
 
-Texto a 100 tokens íntegro y correcto (`17 × 23 = 391` con desglose; cierre `</think>`; sin gibberish). Primera divergencia de IDs frente a la demo Fase F en el token 56 (redacción equivalente, sin degradación; sensibilidad BF16 ya documentada). Errores split-K vs referencia NumPy ≤3.1e-5 absolutos en microbench; suite **29 passed, 6 subtests** (3 tests split-K nuevos).
+100-token text intact and correct (`17 × 23 = 391` with breakdown; `</think>` closure; no gibberish). First ID divergence vs the Phase F demo at token 56 (equivalent wording, no degradation; documented BF16 sensitivity). Split-K errors vs NumPy reference ≤3.1e-5 absolute in microbenchmarks; suite **29 passed, 6 subtests** (3 new split-K tests).
 
-**Objetivo 1 tok/s NO alcanzado** (0.65; faltan ~1.5×). El cuello restante es el cómputo/latencia de los GEMV traducidos por Borealis (~650 GEMV-equivalentes/token tras batching) más ~0.5 s de CPU (GDN, rotaciones de experts, normas, Python). Siguientes arquitecturas candidatas (no implementadas): layout de códigos coalescido/transpuesto por columnas, staging de `x` en memoria compartida del workgroup, GEMM por bloques para verificación especulativa (MTP), y recorte del overhead Python del modelo.
+**1 tok/s goal NOT reached** (0.65; ~1.5× away). The remaining bottleneck is compute/latency of the Borealis-translated GEMVs (~650 GEMV-equivalents/token after batching) plus ~0.5 s of CPU (GDN, expert rotations, norms, Python). Next candidate architectures (not implemented): coalesced/transposed code layout, `x` staging in workgroup shared memory, block GEMM for speculative verification (MTP), and model Python overhead reduction.
 
-### Fase I — layout coalescido/transpuesto + desglose de overhead CPU
+### Phase I — coalesced/transposed layout + CPU overhead breakdown
 
-Orden aprobado por el usuario: (1) layout transpuesto, (2) overhead CPU; MTP como línea separada posterior. Regla: toda integración se confirma con generación real de 100 tokens, mismo prompt y configuración.
+User-approved ordering: (1) transposed layout, (2) CPU overhead; MTP as a later separate line. Rule: every integration is confirmed with real 100-token generation, same prompt and configuration.
 
-**Línea 1 — layout transpuesto (integrado).** Kernels nuevos `trellis_gemv_t.comp`/`lm_gemv_t.comp`: códigos en orden `[palabra][fila]` e `id = k·m + fila`, de modo que hilos consecutivos del workgroup leen direcciones consecutivas en el mismo paso de columna. Soporte en `PersistentPackedLinear(transposed=True)` (transposición una vez en persistentes; transposición al staging en `update_weights`). Microbench vs split-K actual (errores idénticos ≤3.1e-5):
+**Line 1 — transposed layout (integrated).** New `trellis_gemv_t.comp`/`lm_gemv_t.comp` kernels: codes in `[word][row]` order and `id = k·m + row`, so consecutive workgroup threads read consecutive addresses at the same column step. Support in `PersistentPackedLinear(transposed=True)` (one-time transpose in persistent engines; transpose at staging in `update_weights`). Microbench vs current split-K (identical errors ≤3.1e-5):
 
-| Forma | Persistente | Staged (con transposición) |
+| Shape | Persistent | Staged (with transpose) |
 |---|---:|---:|
 | rtr3 GU 1024×2048 | 0.91 → **0.36 ms** (2.5×) | 1.41 → **0.70 ms** (2.0×) |
 | rtr3 DN 2048×512 | 0.44 → 0.37 ms | 0.64 → 0.79 ms ✗ |
@@ -365,59 +365,59 @@ Orden aprobado por el usuario: (1) layout transpuesto, (2) overhead CPU; MTP com
 | lm8 2048×4096 | 1.10 → 0.42 ms (2.6×) | 2.80 → 4.67 ms ✗ |
 | lm6 4096×2048 | 1.12 → 0.43 ms (2.6×) | 2.47 → 4.11 ms ✗ |
 
-Integración quirúrgica: densos persistentes y buckets del head transpuestos (transposición única); experts solo lado GU (staged gana pese a transponer); DN y rutas staged compartidas sin cambios. Sostenido 100 tokens: 0.650 → **0.757 tok/s** (1.32 s/token), primeros 40 IDs idénticos a Fase G, texto coherente.
+Surgical integration: persistent dense and head buckets transposed (one-time transpose); experts GU side only (staged wins despite transposing); DN and shared staged paths unchanged. Sustained 100 tokens: 0.650 → **0.757 tok/s** (1.32 s/token), first 40 IDs identical to Phase G, coherent text.
 
-**Línea 2 — desglose CPU medido (un paso, configuración Fase H):** rotaciones densas restantes 0.036 s (el resto ya en GPU); rotaciones de experts 0.062 s (las `s_out` de experts son `None` en este checkpoint); normas RMS+gated **0.009 s (descartadas como palanca)**; GDN total 0.254 s de los cuales GEMV 0.056 s → recurrencia+conv+GEMMs `a/b` en CPU ≈0.20 s; cProfile: `pread`+parseo frío 0.31 s por token (270 experts, casi siempre miss — la caché mayor no ayudó), residual atención/PLE/HC/Python ~0.24 s. Probado y **revertido** por empeorar el sostenido (puerta de 100 tokens): rotaciones `s_in` DN en GPU vía FWHT-in en el batch (0.714 vs 0.757 tok/s; los dispatches extra cuestan más que el CPU ahorrado). El fetch frío paralelo ya se había revertido en Fase H.
+**Line 2 — measured CPU breakdown (one step, Phase H configuration):** remaining dense rotations 0.036 s (the rest already on GPU); expert rotations 0.062 s (expert `s_out` are `None` on this checkpoint); RMS+gated norms **0.009 s (discarded as a lever)**; GDN total 0.254 s of which GEMV 0.056 s → recurrence+conv+`a/b` GEMMs on CPU ≈0.20 s; cProfile: cold `pread`+parse 0.31 s/token (270 experts, almost always miss — bigger cache did not help), attention/PLE/HC/Python residual ~0.24 s. Tried and **reverted** for worsening sustained (100-token gate): DN `s_in` rotations on GPU via FWHT-in in the batch (0.714 vs 0.757 tok/s; extra dispatches cost more than the CPU saved). Parallel cold fetch was already reverted in Phase H.
 
-**Estado:** 0.757 tok/s sostenidos; objetivo 1 tok/s **no alcanzado** (faltan ~1.3×, ≈0.32 s/token). Restan: GEMV ~0.75 s, frío `pread`+parseo ~0.25–0.30 s, GDN+atención+Python ~0.35 s. Siguiente palanca sin implementar: `x` en memoria compartida del workgroup sobre los kernels transpuestos, parseo frío sin copia, y fusión GPU de conv+recurrencia GDN sin readback de estado. Suite: **31 passed, 6 subtests** (2 tests transpuestos nuevos).
+**Status:** 0.757 tok/s sustained; 1 tok/s goal **not reached** (~1.3× away, ≈0.32 s/token). Remaining: GEMV ~0.75 s, cold `pread`+parse ~0.25–0.30 s, GDN+attention+Python ~0.35 s. Next unimplemented levers: `x` in workgroup shared memory on the transposed kernels, copy-free cold parsing, and GPU conv+recurrence fusion without state readback. Suite: **31 passed, 6 subtests** (2 new transposed tests).
 
-### Fase J — agotamiento de las tres oportunidades restantes
+### Phase J — the three remaining opportunities exhausted
 
-**P1 — `x` en memoria compartida (negativo, eliminado).** Variantes `trellis_gemv_ts`/`lm_gemv_ts`: carga cooperativa de `x[chunk]` a shared + barrera, solo cuando `chunk ≤ 2048` y `m % LS == 0` (sin exits pre-barrier). Microbench vs transpuesto: igual o peor en 5/6 formas (GU 0.35→0.52 ms, lm8 0.39→0.73 ms; solo rtr5 256×8192 −7% dentro de ruido), correcto en todas. La barrera cuesta más que el broadcast que ahorra bajo Borealis. **Sin puerta de sostenido** (el microbench ya era negativo de forma consistente); código y shaders `_ts` eliminados.
+**P1 — `x` in shared memory (negative, removed).** `trellis_gemv_ts`/`lm_gemv_ts` variants: cooperative load of `x[chunk]` to shared + barrier, only when `chunk ≤ 2048` and `m % LS == 0` (no pre-barrier exits). Microbench vs transposed: equal or worse in 5/6 shapes (GU 0.35→0.52 ms, lm8 0.39→0.73 ms; only rtr5 256×8192 −7% within noise), correct in all. The barrier costs more than the broadcast it saves on Borealis. **No sustained gate** (microbench already consistently negative); `_ts` code and shaders removed.
 
-**P2 — copias en carga fría (neutro).** Trazado: `pread`→`bytes`→parseo (copia por parte en `ColdExpertBlobStore._get`)→staging Vulkan (`tobytes` + `memmove`). Bench aislado de miss (280 experts): 75–79 → 70 ms al quitar la copia de parseo (−6–8%). Sostenido 100 tok: 0.712/0.729 vs 0.757 de Fase I — dentro de la varianza térmica entre corridas (±5%). Decisiones: el parseo zero-copy en el codec **compartido** se revirtió por seguridad (arrays read-only en rutas CPU/CUDA/MLX sin beneficio demostrable); se conserva la eliminación local a Vulkan (`write_buffer` con `memmove` directo desde el ndarray y `update_weights` sin `tobytes` intermedio), ejercitada por la suite.
+**P2 — cold-load copies (neutral).** Trace: `pread`→`bytes`→parse (per-part copy in `ColdExpertBlobStore._get`)→Vulkan staging (`tobytes` + `memmove`). Isolated miss bench (280 experts): 75–79 → 70 ms when removing the parse copy (−6–8%). Sustained 100 tok: 0.712/0.729 vs Phase I 0.757 — within run-to-run thermal variance (±5%). Decisions: zero-copy parsing in the **shared** codec was reverted for safety (read-only arrays on CPU/CUDA/MLX paths with no demonstrable benefit); the Vulkan-local elimination is kept (`write_buffer` with direct `memmove` from the ndarray and `update_weights` without intermediate `tobytes`), exercised by the suite.
 
-**P3 — GDN fusionado/persistente (neutro, experimental).** El step Vulkan creaba 5 buffers + descriptor por llamada y el wrapper releía el estado (2 MB) a CPU por capa/token. Ahora `VulkanGDNStep` es persistente (buffers/descriptor/command buffer únicos) y el wrapper solo resetea al cambiar de caché y solo relee estado con `record_hist=True`. Sostenido con `gdn_vulkan=True`: 0.721 tok/s, primeros 40 IDs idénticos a CPU-GDN, texto coherente — sin beneficio neto demostrable frente a la recurrencia CPU (conv y GEMMs `a/b` siguen en CPU en ambas rutas; fusionar la conv en el kernel se estimó ≤0.05 s, no justificado). Se conserva como ruta experimental **desactivada por defecto**.
+**P3 — fused/persistent GDN (neutral, experimental).** The Vulkan step created 5 buffers + descriptor per call and the wrapper read state (2 MB) back to CPU per layer/token. Now `VulkanGDNStep` is persistent (single buffers/descriptor/command buffer) and the wrapper only resets on cache change and only reads state back with `record_hist=True`. Sustained with `gdn_vulkan=True`: 0.721 tok/s, first 40 IDs identical to CPU-GDN, coherent text — no demonstrable net benefit vs the CPU recurrence (conv and `a/b` GEMMs remain on CPU in both paths; fusing conv into the kernel was estimated ≤0.05 s, not justified). Kept as an experimental path **off by default**.
 
-**Consolidación final:** mejor implementación conocida = Fase I (transpuesto) + copia local Vulkan de P2 + step GDN persistente (flag off). Eliminado el código abandonado de P1 (`*_ts`). Suite: **32 passed (incl. test de concurrencia cold), 1 skipped, 6 subtests**. Benchmark final mismo prompt/config: **100 tokens, 1.481 s/token = 0.675 tok/s** (148.1 s de generación; banda de corridas J: 0.675–0.757 según temperatura tras cargas sostenidas repetidas). Mejora sobre la línea base Fase I: **ninguna demostrable** (las tres palancas agotadas: negativa/neutra/neutra). Texto final íntegro y correcto (`17 × 23 = 391` con desglose y cierre `</think>`).
+**Final consolidation:** best known implementation = Phase I (transposed) + P2 Vulkan-local copy elimination + persistent GDN step (flag off). Abandoned P1 code (`*_ts`) removed. Suite: **32 passed (incl. cold concurrency test), 1 skipped, 6 subtests**. Final benchmark same prompt/config: **100 tokens, 1.481 s/token = 0.675 tok/s** (148.1 s generation; J run band: 0.675–0.757 by temperature after repeated sustained loads). Improvement over the Phase I baseline: **none demonstrable** (the three levers exhausted: negative/neutral/neutral). Final text intact and correct (`17 × 23 = 391` with breakdown and `</think>` closure).
 
-### Auditoría integrada post-Fase J — correctitud, lifecycle y atención residente
+### Integrated audit post-Phase J — correctness, lifecycle and resident attention
 
-Rama `vulkan-runtime-audit` desde `0b5aa0f`. Baseline pre-cambios (×3, mismo prompt/config): 1280.0 / 1225.3 / 1305.0 ms → **mediana 1280 ms = 0.781 tok/s** (NAND 41.9→45.9 °C). Sin capa de validación KHRONOS en el host (solo `MESA_device_select`); lifecycle verificado por stress de reutilización ×10k.
+Branch `vulkan-runtime-audit` from `0b5aa0f`. Pre-change baseline (×3, same prompt/config): 1280.0 / 1225.3 / 1305.0 ms → **median 1280 ms = 0.781 tok/s** (NAND 41.9→45.9 °C). No KHRONOS validation layer on the host (only `MESA_device_select`); lifecycle verified by ×10k reuse stress.
 
-**Bugs silenciosos confirmados y reparados:**
-1. **Ranking QSA:** `bool used[256]` indexado por `g < G` con G hasta 512+ → acceso fuera de bounds. Ahora bitset SSBO por query (`used[q·W + g/32]`), mismo algoritmo y desempate exacto por bits FP32. Test: IDs exactos vs CPU con G=512 y G=300.
-2. **Atención QSA:** arrays `tokens[520]`/`scores[520]` con tope `nt < 512` truncaban el presupuesto (512 grupos = 2048 tokens) en silencio. Ahora softmax online por streaming (sin arrays acotados; `acc[256]` con validación host `D ≤ 256`), replicando la máscara CPU por grupo válido + cola. Test: presupuesto completo (512 grupos, 2048 tokens, pos 2047 y 2002 con cola) vs `qsa_attention_torch` dentro de 2e-3 rel.
-3. **Posiciones KV:** el bridge ignoraba `pos` explícito y usaba `arange(start_pos,…)`. Ahora espeja las posiciones exactas (y crece la caché si `max(pos)+1` lo exige). Test con posiciones no contiguas [5,9,13] vs caché CPU.
-4. **Command pool:** creado con `flags=0` pero se usaba `vkResetCommandBuffer` (exige `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT`). Flag corregido, reset explícito tras `end` en `dispatch()`/`begin_record()`, lock único `RLock` para queue/pools, contadores en `ctx.stats()`.
-5. **Readback de mappings grandes:** `read_buffer` no recordaba mappings >1 MiB y el segundo `vkMapMemory` fallaba (descubierto en prefill largo T=256). Ahora se recuerda el puntero, igual que en `write_buffer`.
+**Confirmed silent bugs repaired:**
+1. **QSA ranking:** `bool used[256]` indexed by `g < G` with G up to 512+ → out-of-bounds access. Now a per-query SSBO bitset (`used[q·W + g/32]`), same algorithm and exact FP32-bit tie-breaking. Test: exact IDs vs CPU with G=512 and G=300.
+2. **QSA attention:** `tokens[520]`/`scores[520]` arrays capped at `nt < 512` silently truncated the budget (512 groups = 2048 tokens). Now streaming online softmax (no bounded arrays; `acc[256]` with host validation `D ≤ 256`), replicating the CPU valid-group mask + tail. Test: full budget (512 groups, 2048 tokens, pos 2047 and 2002 with tail) vs `qsa_attention_torch` within 2e-3 rel.
+3. **KV positions:** the bridge ignored explicit `pos` and used `arange(start_pos,…)`. Now it mirrors the exact positions (and grows the cache if `max(pos)+1` requires it). Test with non-contiguous positions [5,9,13] vs CPU cache.
+4. **Command pool:** created with `flags=0` but `vkResetCommandBuffer` was used (requires `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT`). Flag fixed, explicit reset after `end` in `dispatch()`/`begin_record()`, single `RLock` for queue/pools, counters in `ctx.stats()`.
+5. **Large-mapping readback:** `read_buffer` did not remember mappings >1 MiB and the second `vkMapMemory` failed (found in long T=256 prefill). The pointer is now remembered, as in `write_buffer`.
 
-**Arquitectura KV/atención (§3–§4):** `VulkanQSAEngine` residente por caché: rank y atención consumen los buffers persistentes de `VulkanKVCache` con offset por capa en params; ranking→barrera→atención en **una** submission; scratch grow-only con recreación/binding de descriptor sets solo al crecer o al cambiar los buffers tras `grow()`. `read_numpy()` queda para tests/diagnóstico, fuera del camino normal: por token se eliminan ~22 MB/capa de readback completo ×10 capas y la re-sobada K/V por capa. Writes KV: heads K+V de la capa en una sola submission (antes 2 submits/head con wait). Guardas: `ring`/`host`/`mode_id != 1`/denso más allá del presupuesto → fallback CPU exacto.
+**KV/attention architecture (§3–§4):** per-cache resident `VulkanQSAEngine`: rank and attention consume the persistent `VulkanKVCache` buffers with per-layer offset in params; ranking→barrier→attention in **one** submission; grow-only scratch with descriptor-set recreation/binding only on growth or buffer change after `grow()`. `read_numpy()` remains for tests/diagnostics, out of the normal path: per token this removes ~22 MB/layer of full readback ×10 layers and the per-layer K/V re-upload. KV writes: layer K+V heads in a single submission (previously 2 submits/head with wait). Guards: `ring`/`host`/`mode_id != 1`/dense beyond budget → exact CPU fallback.
 
-**Recursos (§6):** caché de pipelines por contexto `(sha1(shader), bindings, local_size)` — 16 pipelines para todo el proceso en la corrida larga; FWHT solo cuando hay signos (con validación pow2 ≤4096 y rechazo explícito), sin buffers/sets huérfanos. Stats: buffers/descriptor sets/pools/submissions/waits/resets/scratch resizes.
+**Resources (§6):** per-context pipeline cache `(sha1(shader), bindings, local_size)` — 16 pipelines for the whole long process; FWHT only when signs exist (with pow2 ≤4096 validation and explicit rejection), no orphan buffers/sets. Stats: buffers/descriptor sets/pools/submissions/waits/resets/scratch resizes.
 
-**Aislamiento (§8):** atención resuelta por identidad del tensor K (`_BUF_CACHE`), no por «primer caché registrado»; `restore()` retira solo entradas propias y desinstala patches solo cuando no quedan registries vivos. Test con dos modelos/cachés intercalados + restore parcial.
+**Isolation (§8):** attention resolved by K-tensor identity (`_BUF_CACHE`), not by "first registered cache"; `restore()` removes only owned entries and uninstalls patches only when no registries remain live. Test with two interleaved models/caches + partial restore.
 
-**Tests (§9):** `test_long_context_ring_wrap…` renombrado a `test_long_context_growth_matches_cpu` (cap 64 real, 70 posiciones, cruza capacidad y ejercita `grow()`); nuevo test de fallback de ring por delegación a CPU. El ring `host_q8` es CUDA/UVA-only: en CPU el bridge delega siempre que `ring is not None`.
+**Tests (§9):** `test_long_context_ring_wrap…` renamed to `test_long_context_growth_matches_cpu` (real cap 64, 70 positions, crosses capacity and exercises `grow()`); new ring-to-CPU delegation fallback test. The `host_q8` ring is CUDA/UVA-only: on CPU the bridge delegates whenever `ring is not None`.
 
-**Medición final (misma config):**
+**Final measurement (same config):**
 
-| Métrica | Baseline (pre-auditoría) | Auditoría integrada |
+| Metric | Baseline (pre-audit) | Integrated audit |
 |---|---:|---:|
-| Ordinario 100 tok (mediana ×3) | 0.781 tok/s (1.280 s/tok) | **0.931 tok/s (1.074 s/tok)** |
-| Rango ×3 | 0.766–0.816 tok/s | 0.883–0.931 tok/s |
-| IDs vs baseline | — | 100/100 idénticos (×3) |
-| Contexto largo 1401 tok prefill + decode | no medible correcto (truncaba a 512 tokens) | prefill 1172 s; decode 2.742 s/tok a ~1400 ctx, texto coherente |
-| Readback KV en atención normal | ~22 MB/capa ×10 | **0** |
-| Upload K/V por capa | ~264 KB ×10 | **0** (buffers residentes) |
-| Pipelines creadas (proceso largo) | cientos (1 por instancia) | 16 |
-| Descriptor sets en régimen | allocs por llamada (rank/attn) | 0 por token (solo al crecer) |
+| Ordinary 100 tok (median ×3) | 0.781 tok/s (1.280 s/tok) | **0.931 tok/s (1.074 s/tok)** |
+| ×3 range | 0.766–0.816 tok/s | 0.883–0.931 tok/s |
+| IDs vs baseline | — | 100/100 identical (×3) |
+| Long context 1401 tok prefill + decode | not correctly measurable (truncated at 512 tokens) | prefill 1172 s; decode 2.742 s/tok at ~1400 ctx, coherent text |
+| KV readback in normal attention | ~22 MB/layer ×10 | **0** |
+| Per-layer K/V upload | ~264 KB ×10 | **0** (resident buffers) |
+| Pipelines created (long process) | hundreds (1 per instance) | 16 |
+| Descriptor sets in steady state | per-call allocs (rank/attn) | 0 per token (only on growth) |
 
-Temperatura: baseline NAND 41.9→45.9 °C; finales 44.9→46.9 °C (más caliente y aun así más rápido; rangos sin solape). Suite: **38 passed, 1 skipped, 6 subtests** (backend 22 + integración 13 + ranking/cold). Mejora mediana de tiempo: **−16%** (tok/s +19%), sobre el umbral del 5% de ruido.
+Temperature: baseline NAND 41.9→45.9 °C; finals 44.9→46.9 °C (hotter and still faster; ranges do not overlap). Suite: **38 passed, 1 skipped, 6 subtests** (backend 22 + integration 13 + ranking/cold). Median time improvement: **−16%** (tok/s +19%), above the 5% noise threshold.
 
-**Cierre de dos revisiones posteriores (misma rama):** (1) *Visibilidad de memoria* — las barreras de los recorders ahora tienen destino `HOST` (`dstStageMask` incluye HOST, `dstAccessMask` incluye `HOST_READ`), `dispatch()` registra una barrera equivalente antes de `end`, y si el tipo de memoria elegido no fuera coherente se aplican `vkFlushMappedMemoryRanges`/`vkInvalidateMappedMemoryRanges` en writes/reads (en este host el tipo elegido es coherente: no-op). Test de regresión: `test_read_buffer_large_repeated`. (2) *Oracle de la ruta residente* — `test_resident_engine_full_budget_oracle`: escribe una KV cache real de 2048 posiciones en 2 capas, ejecuta `VulkanQSAEngine` (rank+atención en una submission, offsets por capa) en pos 2002/2047 con `read_numpy` prohibido por espía, y compara contra `qsa_attention_torch`. Sostenido tras los fixes: 0.919 tok/s (corrida única), IDs 100/100 idénticos al baseline. Revisión externa posterior detectó y se corrigieron tres constantes de portabilidad en esa misma ruta: la máscara debe ser `HOST_READ` (`0x2000`, no `0x4000` que es `HOST_WRITE`; la etapa HOST `0x4000` sí era correcta), `VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE` vale 6 (no 5), y los rangos flush/invalidate usan offset 0 + `VK_WHOLE_SIZE` (alineación `nonCoherentAtomSize` satisfecha por construcción). Cubierto por `test_noncoherent_flush_invalidate_path` (fuerza el camino no-coherente y ejercita las llamadas reales); sostenido tras la corrección: 0.903 tok/s, IDs idénticos. Coherencia mapping/rango: `create_buffer` conserva `alloc_size` (`mr.size`), los tres caminos de mapeo (`write_buffer`/`read_buffer`/`map_buffer`) mapean la asignación completa desde offset 0 con `VK_WHOLE_SIZE` y registran `mapped_size == alloc_size`, de modo que el rango flush/invalidate (`WHOLE_SIZE` desde 0) alcanza exactamente el final de la asignación; la política de no-unmap de mappings grandes en Borealis no cambia. Cubierto por `test_mapping_covers_allocation`; sostenido tras el ajuste: 0.878 tok/s (corrida única), IDs idénticos.
+**Closure of two later reviews (same branch):** (1) *Memory visibility* — recorder barriers now target `HOST` (`dstStageMask` includes HOST, `dstAccessMask` includes `HOST_READ`), `dispatch()` records an equivalent barrier before `end`, and if the selected memory type were not coherent, `vkFlushMappedMemoryRanges`/`vkInvalidateMappedMemoryRanges` are applied on writes/reads (on this host the selected type is coherent: no-op). Regression test: `test_read_buffer_large_repeated`. (2) *Resident-path oracle* — `test_resident_engine_full_budget_oracle`: writes a real 2048-position KV cache in 2 layers, runs `VulkanQSAEngine` (rank+attention in one submission, per-layer offsets) at pos 2002/2047 with `read_numpy` spy-forbidden, and compares against `qsa_attention_torch`. Sustained after the fixes: 0.919 tok/s (single run), IDs 100/100 identical to baseline. A later external review found and fixed three portability constants on that same path: the mask must be `HOST_READ` (`0x2000`, not `0x4000` which is `HOST_WRITE`; the HOST stage `0x4000` was correct), `VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE` is 6 (not 5), and flush/invalidate ranges use offset 0 + `VK_WHOLE_SIZE` (`nonCoherentAtomSize` alignment satisfied by construction). Covered by `test_noncoherent_flush_invalidate_path` (forces the non-coherent path and exercises the real calls); sustained after the correction: 0.903 tok/s, identical IDs. Mapping/range coherence: `create_buffer` keeps `alloc_size` (`mr.size`), the three mapping paths (`write_buffer`/`read_buffer`/`map_buffer`) map the whole allocation from offset 0 with `VK_WHOLE_SIZE` and record `mapped_size == alloc_size`, so the flush/invalidate range (`WHOLE_SIZE` from 0) reaches exactly the allocation end; the Borealis no-unmap policy for large mappings is unchanged. Covered by `test_mapping_covers_allocation`; sustained after the adjustment: 0.878 tok/s (single run), identical IDs.
 
-### Comandos Fase F
+### Phase F commands
 ```sh
 .venv-vulkan/bin/python /tmp/opencode/dev_real_infer.py
 .venv-vulkan/bin/python /tmp/opencode/dev_real_isolate.py
@@ -444,16 +444,16 @@ Temperatura: baseline NAND 41.9→45.9 °C; finales 44.9→46.9 °C (más calien
 
 ## 12. Outstanding work (priority order)
 
-Estado tras la auditoría integrada (mediana 0.931 tok/s; objetivo 1 tok/s aún abierto). Cerrado por la auditoría: límites QSA sin truncado, atención residente sin readback, writes KV agrupados, lifecycle de command buffers, caché de pipelines/FWHT, posiciones explícitas, aislamiento multi-bridge y test de crecimiento real (ver sección de auditoría).
+Status after the integrated audit (0.931 tok/s median; 1 tok/s goal still open). Closed by the audit: QSA limits without truncation, resident attention without KV readback, batched KV writes, command-buffer lifecycle, pipeline/FWHT cache, explicit positions, multi-bridge isolation and the real growth test (see audit section).
 
-1. **Profiling**: hecho en Fases H–J (por componente, por formato, cProfile, microbenchmarks). El techo autoregresivo T=1 con shaders actuales está caracterizado: cómputo/latencia GEMV en Borealis + ~0.5 s de CPU (frío, GDN, Python).
-2. **Agotado con resultado negativo** (no reabrir sin evidencia nueva): `x` en memoria compartida sobre kernels transpuestos (Fase J P1, peor en 5/6 formas); batching de submissions sin más (medido ~13% en microbench de experts, ya aplicado donde importaba); fetch frío paralelo y caché cold mayor (Fases H/J, sin mejora sostenida); rotaciones DN en GPU (Fase I, peor); workgroup 256 (Fase H, peor en sostenido).
-3. **Agotado con resultado neutro**: copias en carga fría (bench aislado −6% en miss, sostenido dentro de varianza; zero-copy en codec compartido revertido por seguridad); GDN Vulkan persistente sin readback (0.721 tok/s, flag off por defecto; conv sigue en CPU en ambas rutas).
-4. **Abierto — siguiente arquitectura fuera de este carril**: verificación especulativa/MTP con GEMM por bloques (varios tokens por iteración). Es una línea separada por decisión del usuario; no mezclar con mediciones autoregresivas.
-5. **Abierto — medición**: cuantificar paridad numérica a largo plazo vs CPU en el checkpoint real (prompts largos, >100 tokens) y varianza térmica entre corridas sostenidas (dejar enfriar entre benchmarks de 100 tokens).
-6. **Abierto — GPU GDN completa solo si se mide antes**: fusión conv+delta en un kernel se estimó ≤0.05 s/token; únicamente reconsiderar con una medición aislada que lo justifique.
+1. **Profiling**: done in Phases H–J (per-component, per-format, cProfile, microbenchmarks). The T=1 autoregressive ceiling with current shaders is characterized: GEMV compute/latency on Borealis + ~0.5 s of CPU (cold, GDN, Python).
+2. **Exhausted with a negative result** (do not reopen without new evidence): `x` in shared memory on transposed kernels (Phase J P1, worse in 5/6 shapes); submission batching alone (measured ~13% in expert microbench, already applied where it mattered); parallel cold fetch and larger cold cache (Phases H/J, no sustained gain); DN rotations on GPU (Phase I, worse); workgroup 256 (Phase H, worse sustained).
+3. **Exhausted with a neutral result**: cold-load copies (isolated bench −6% on miss, sustained within variance; zero-copy in the shared codec reverted for safety); persistent Vulkan GDN without readback (0.721 tok/s, flag off by default; conv remains on CPU in both paths).
+4. **Open — next architecture off this track**: speculative verification/MTP with block GEMMs (several tokens per iteration). A separate line by user decision; do not mix with autoregressive measurements.
+5. **Open — measurement**: long-term numerical parity vs CPU on the real checkpoint (long prompts, >100 tokens) and thermal variance between sustained runs (cool down between 100-token benchmarks).
+6. **Open — full GPU GDN only if measured first**: conv+delta fusion in one kernel was estimated ≤0.05 s/token; reconsider only with an isolated measurement that justifies it.
 
-Hecho y cerrado en fases anteriores (no reabrir salvo regresión): persistencia de recursos (A), kernels dense/block-16/NVFP4/GDN-step (B), recorrido fixture (C), QSA+KV (D), persistencia de descriptor sets KV y de `VulkanDenseLinear` (correcciones Fase F), experts routed + packing LM verdadero + head/densos persistentes (G), split-K + batching por capa + rotaciones densas GPU (H), layout transpuesto (I), paso GDN persistente sin readback y copias locales Vulkan eliminadas (J).
+Done and closed in earlier phases (do not reopen except on regression): resource persistence (A), dense/block-16/NVFP4/GDN-step kernels (B), fixture end-to-end (C), QSA+KV (D), KV descriptor-set and `VulkanDenseLinear` persistence (Phase F fixes), routed experts + true LM packing + persistent head/dense (G), split-K + per-layer batching + GPU dense rotations (H), transposed layout (I), persistent GDN step without readback and Vulkan-local copy elimination (J), full integrated audit (post-J).
 
 ---
 

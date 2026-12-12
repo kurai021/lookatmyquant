@@ -1,6 +1,6 @@
 """Vulkan sparse QSA attention.
 
-Fase J: the resident engine consumes the persistent Vulkan KV cache buffers
+Phase J: the resident engine consumes the persistent Vulkan KV cache buffers
 directly (layer offset in shader params), keeps QSA ranking output on the
 GPU, and records rank -> barrier -> attention in one submission. The legacy
 per-call `VulkanQSAAttention` remains as a test/fallback adapter over the
@@ -64,7 +64,7 @@ class VulkanQSAAttention:
 
 
 class VulkanQSAEngine:
-    """Persistent resident QSA engine bound to one VulkanKVCache (Fase J §3)."""
+    """Persistent resident QSA engine bound to one VulkanKVCache (Phase J §3)."""
 
     def __init__(self, ctx, vc):
         self.ctx = ctx

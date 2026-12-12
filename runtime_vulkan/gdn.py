@@ -12,7 +12,7 @@ _SPV = _SHADER.with_suffix(".spv")
 class VulkanGDNStep:
     """Persistent state `S[HV,DK,DV]`; one recurrent update per call.
 
-    Fase J: input buffers, descriptor set and command buffer are created once
+    Phase J: input buffers, descriptor set and command buffer are created once
     (previously five buffers + a descriptor set were allocated per call).
     """
 

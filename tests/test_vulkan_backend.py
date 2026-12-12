@@ -73,7 +73,7 @@ def test_persistent_packed_linear_matches_numpy(ctx, fmt, n):
 
 @pytest.mark.parametrize("fmt,n,sk", [("rtr2", 2048, 8), ("lm6", 512, 8), ("lm8", 2048, 4)])
 def test_splitk_packed_linear_matches_numpy(ctx, fmt, n, sk):
-    """Fase H: split-K GEMV must match the row-per-thread kernel's reference."""
+    """Phase H: split-K GEMV must match the row-per-thread kernel's reference."""
     from runtime_vulkan import PersistentPackedLinear
     x, codes, scales, lut, si, so, want = _linear_case(fmt, n, 64)
     got = PersistentPackedLinear(ctx, fmt, codes, scales, lut, n,
@@ -83,7 +83,7 @@ def test_splitk_packed_linear_matches_numpy(ctx, fmt, n, sk):
 
 @pytest.mark.parametrize("fmt,n,sk", [("rtr2", 2048, 8), ("lm6", 512, 8)])
 def test_transposed_splitk_matches_numpy(ctx, fmt, n, sk):
-    """Fase I: transposed/coalesced layout must match the same reference."""
+    """Phase I: transposed/coalesced layout must match the same reference."""
     from runtime_vulkan import PersistentPackedLinear
     x, codes, scales, lut, si, so, want = _linear_case(fmt, n, 64)
     got = PersistentPackedLinear(ctx, fmt, codes, scales, lut, n,
@@ -161,7 +161,7 @@ def test_vulkan_fwht_matches_numpy(ctx, n):
 
 
 def test_read_buffer_large_repeated(ctx):
-    """Fase J §1 regression: large read_buffer mappings are remembered, not re-mapped."""
+    """Phase J §1 regression: large read_buffer mappings are remembered, not re-mapped."""
     data = np.arange(1 << 19, dtype=np.uint32)
     buf = ctx.create_buffer(data=data, usage=0x20 | 0x2 | 0x4)
     first = np.frombuffer(ctx.read_buffer(buf), np.uint32)
@@ -197,22 +197,37 @@ def test_noncoherent_flush_invalidate_path(ctx):
 
 
 def test_mapping_covers_allocation(ctx):
-    """Audit follow-up: mapped range == allocation range for flush/invalidate."""
-    data = np.arange(1 << 19, dtype=np.uint32)  # 2 MiB: stays mapped (Borealis rule)
-    buf = ctx.create_buffer(data=data, usage=0x20 | 0x2 | 0x4)
+    """Audit follow-up: read_buffer's first mapping covers the whole allocation."""
+    # Size-only creation: no initial write/mapping, so read_buffer below must
+    # take its fresh-mapping branch (not the already-mapped shortcut).
+    buf = ctx.create_buffer(size=(1 << 19) * 4, usage=0x20 | 0x2 | 0x4)
+    assert buf["mapped"] is None and buf["mapped_size"] == 0
     assert buf["alloc_size"] >= buf["size"]
-    # create_buffer mapped+unmapped the small-write path or kept it mapped;
-    # force a fresh whole mapping through read_buffer and check coverage.
-    got = np.frombuffer(ctx.read_buffer(buf), np.uint32)
-    assert np.array_equal(got, data)
+    got = ctx.read_buffer(buf)
+    assert len(got) == buf["size"]
     assert buf["mapped"] is not None
     assert buf["mapped_size"] == buf["alloc_size"] >= buf["size"]
     r = ctx._mapped_range(buf)
     assert r.offset == 0 and r.size == 0xFFFFFFFFFFFFFFFF
 
 
+def test_map_buffer_covers_allocation(ctx):
+    """map_buffer() persistent mapping also spans the whole allocation."""
+    buf = ctx.create_buffer(size=4096, usage=0x20 | 0x2 | 0x4)
+    assert buf["mapped"] is None
+    ptr = ctx.map_buffer(buf)
+    assert buf["mapped"] == ptr
+    assert buf["mapped_size"] == buf["alloc_size"] >= buf["size"]
+    r = ctx._mapped_range(buf)
+    assert r.offset == 0 and r.size == 0xFFFFFFFFFFFFFFFF
+    data = np.arange(1024, dtype=np.uint32)
+    ctx.write_mapped(ptr, data.tobytes())
+    got = np.frombuffer(ctx.read_buffer(buf), np.uint32)
+    assert np.array_equal(got, data)
+
+
 def test_command_recorder_reuse_10000(ctx):
-    """Fase J §5: reset/re-record/submit one recorder 10000 times without error."""
+    """Phase J §5: reset/re-record/submit one recorder 10000 times without error."""
     from runtime_vulkan import PersistentPackedLinear
     rng = np.random.default_rng(9)
     m, n = 64, 64

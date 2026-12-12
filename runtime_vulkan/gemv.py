@@ -112,7 +112,7 @@ def compile_lm_t_shader(bits: int, ls: int = 64, force: bool = False) -> bytes:
 def pack_lm_for_vulkan(codes: np.ndarray, bits: int, n: int) -> np.ndarray:
     """Convert repository LM packing into the true u32 stream consumed by lm_gemv.comp.
 
-    Fase G: packs codes at their native bit width (lm8: 4/word, lm6: 4 codes in
+    Phase G: packs codes at their native bit width (lm8: 4/word, lm6: 4 codes in
     the low 24 bits of a word, lm4: 8/word) instead of expanding every stored
     byte to a uint32, cutting staged weight bytes ~4x for lm6/lm8. Inputs that
     are already u32 streams of the true width pass through unchanged, so

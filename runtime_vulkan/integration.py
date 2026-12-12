@@ -80,7 +80,7 @@ def _uninstall_moe_patch():
 
 
 def _run_fused_batched(ent, x):
-    """One submission for all linears of a FusedPackedStage at T=1 (Fase H)."""
+    """One submission for all linears of a FusedPackedStage at T=1 (Phase H)."""
     entries, rec = ent["entries"], ent["rec"]
     orig = x.shape[:-1]
     n0 = entries[0][1].n
@@ -272,9 +272,9 @@ class VulkanPackedLinearImpl:
                                         else np.zeros(1, np.float32), np.float32)
         self._own = persistent_weights
         if persistent_weights:
-            # Fase G: weights uploaded once; no per-token staging copy. Viable
+            # Phase G: weights uploaded once; no per-token staging copy. Viable
             # in heap terms now that lm codes are truly bit-packed.
-            # Fase H: rotations on GPU (same submission) when FWHT-valid.
+            # Phase H: rotations on GPU (same submission) when FWHT-valid.
             from .persistent import splitk_for
             def _fwht_ok(v):
                 return 0 < v <= 4096 and (v & (v - 1)) == 0
@@ -380,7 +380,7 @@ class VulkanModelBridge:
                 print("  fallback:", u, flush=True)
 
     def restore(self):
-        # Fase J §8: remove only entries owned by this bridge; class patches
+        # Phase J §8: remove only entries owned by this bridge; class patches
         # stay installed while any other bridge still has live entries.
         for L, _ in self.impls:
             _REGISTRY.pop(id(L), None)

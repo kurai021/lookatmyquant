@@ -77,7 +77,7 @@ def _expert_engine(ctx, fmt: str, m: int, n: int) -> PersistentPackedLinear:
 
 
 class VulkanMoEExperts:
-    """Vulkan routed-expert GEMVs for one PackedQwen4MoE (Fase G).
+    """Vulkan routed-expert GEMVs for one PackedQwen4MoE (Phase G).
 
     Replicates PackedQwen4MoE._run_one_expert for rtr* experts (hot slabs and
     cold blobs) with the GEMVs on Vulkan; rotations stay on CPU exactly as in
@@ -202,7 +202,7 @@ class VulkanMoEExperts:
         return rows
 
     def run_routed_batched(self, xr_row: np.ndarray, topk_idx, topk_w):
-        """All K experts of one token: one GU submission + one DN submission (Fase H)."""
+        """All K experts of one token: one GU submission + one DN submission (Phase H)."""
         from runtime_cuda.qwen4.model import _fast_rht_in, _fast_rht_out
         moe = self.moe
         H, I = moe.H, moe.I

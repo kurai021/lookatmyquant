@@ -47,7 +47,7 @@ def test_qsa_rank_and_attention(ctx):
 
 
 def test_qsa_rank_large_groups_exact(ctx):
-    """Fase J §2.1: G=512 (and non-multiple G=300) ranking must match CPU exactly."""
+    """Phase J §2.1: G=512 (and non-multiple G=300) ranking must match CPU exactly."""
     from runtime_cuda.qwen4.attention import select_qsa_groups
     from runtime_vulkan import VulkanQSARank
     rank = VulkanQSARank(ctx)
@@ -62,7 +62,7 @@ def test_qsa_rank_large_groups_exact(ctx):
 
 
 def test_qsa_attention_full_budget(ctx):
-    """Fase J §2.2: all 512 selected groups (2048 tokens) attend, no truncation."""
+    """Phase J §2.2: all 512 selected groups (2048 tokens) attend, no truncation."""
     from runtime_cuda.qwen4.attention import quantize_kv, qsa_attention_torch
     from runtime_vulkan import VulkanQSAAttention
     attn = VulkanQSAAttention(ctx)
@@ -83,7 +83,7 @@ def test_qsa_attention_full_budget(ctx):
 
 
 def test_resident_engine_full_budget_oracle(ctx):
-    """Fase J §2 follow-up: resident engine (rank+attn, layer offsets) vs CPU oracle."""
+    """Phase J §2 follow-up: resident engine (rank+attn, layer offsets) vs CPU oracle."""
     from runtime_cuda.qwen4.attention import quantize_kv, qsa_attention_torch, select_qsa_groups
     from runtime_vulkan import VulkanKVCache
     from runtime_vulkan.attention import VulkanQSAEngine
@@ -269,7 +269,7 @@ def test_periodic_scaled_fixture_matches_cpu(periodic_dir, ctx):
 
 
 def test_vulkan_moe_and_persistent_dense_match_cpu(periodic_dir, ctx):
-    """Fase G: routed experts on Vulkan + persistent dense weights vs CPU."""
+    """Phase G: routed experts on Vulkan + persistent dense weights vs CPU."""
     from runtime_cuda.qwen4.model import Qwen4CUDAModel
     from runtime_vulkan import (VulkanModelBridge, install_attention_bridge,
                                 bind_cache, remove_attention_bridge)
@@ -294,7 +294,7 @@ def test_vulkan_moe_and_persistent_dense_match_cpu(periodic_dir, ctx):
 
 
 def test_long_context_growth_matches_cpu(ctx, fixture_dir):
-    # Fase J §9: Qwen4Cache enforces cap>=64, so use cap=64 with 70 positions
+    # Phase J §9: Qwen4Cache enforces cap>=64, so use cap=64 with 70 positions
     # to genuinely cross capacity and exercise Vulkan cache growth. (The
     # host_q8 ring path is CUDA/UVA-only; see ring fallback test below.)
     from runtime_cuda.qwen4.model import Qwen4CUDAModel
@@ -320,7 +320,7 @@ def test_long_context_growth_matches_cpu(ctx, fixture_dir):
 
 
 def test_explicit_kv_positions_mirror_cpu(ctx, fixture_dir):
-    """Fase J §7: explicit (non-contiguous) positions must mirror CPU exactly."""
+    """Phase J §7: explicit (non-contiguous) positions must mirror CPU exactly."""
     from runtime_cuda.qwen4.model import Qwen4CUDAModel
     from runtime_vulkan import (VulkanModelBridge, install_attention_bridge,
                                 bind_cache, remove_attention_bridge)
@@ -355,7 +355,7 @@ def test_explicit_kv_positions_mirror_cpu(ctx, fixture_dir):
 
 
 def test_two_bridges_isolation(ctx, fixture_dir):
-    """Fase J §8: two models/caches interleaved; restoring one keeps the other."""
+    """Phase J §8: two models/caches interleaved; restoring one keeps the other."""
     from runtime_cuda.qwen4.model import Qwen4CUDAModel, PackedQwen4Linear
     from runtime_cuda.qwen4 import attention as cpu_attention
     from runtime_vulkan import (VulkanModelBridge, install_attention_bridge,
@@ -394,7 +394,7 @@ def test_two_bridges_isolation(ctx, fixture_dir):
 
 
 def test_attend_ring_falls_back_to_cpu(ctx, fixture_dir):
-    """Fase J §9: ring configurations delegate to the CPU reference."""
+    """Phase J §9: ring configurations delegate to the CPU reference."""
     from runtime_cuda.qwen4.model import Qwen4CUDAModel
     from runtime_cuda.qwen4 import attention as cpu_attention
     from runtime_vulkan import (VulkanModelBridge, install_attention_bridge,

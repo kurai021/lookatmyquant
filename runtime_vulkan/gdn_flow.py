@@ -19,7 +19,7 @@ def make_vulkan_gdn(ctx, layer):
     rep = HV // HK
     step = VulkanGDNStep(ctx, HV, DK, DV)
     idx = layer.layer_idx
-    cache_id = [None]  # Fase J: step state lives on GPU; reset on cache change,
+    cache_id = [None]  # Phase J: step state lives on GPU; reset on cache change,
     # and only read state back when recording history (no per-token readback).
 
     def run(x, cache=None, *, record_hist=False):

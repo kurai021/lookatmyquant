@@ -12,7 +12,7 @@ from runtime_cuda.format_metadata import is_rtr_fmt, rtr_wpr, rtr_bit_offsets
 
 
 def splitk_for(fmt: str, m: int, n: int) -> int:
-    """Heuristic split-K factor from real-device microbenchmarks (Fase H).
+    """Heuristic split-K factor from real-device microbenchmarks (Phase H).
 
     Split-K wins when rows alone underfill the device (small m) or the row
     length is large; gains saturate once ~16k threads are in flight.
@@ -38,7 +38,7 @@ class PersistentPackedLinear:
         self.s_in = s_in
         self.s_out = s_out
         self.row_scale = None if row_scale is None else np.ascontiguousarray(row_scale, dtype=np.float32)
-        # Fase J §6: FWHT resources only when signs actually require them,
+        # Phase J §6: FWHT resources only when signs actually require them,
         # with explicit dimension validation (no silent unsupported shapes).
         def _fwht_ok(v):
             return 0 < v <= 4096 and (v & (v - 1)) == 0
@@ -188,7 +188,7 @@ class PersistentPackedLinear:
             recorder.dispatch(self.gemv_pipeline, self.dset_g, (self.m + 63) // 64)
 
     def record_into(self, recorder):
-        """Append this engine's dispatch chain to a shared recorder (Fase G batching)."""
+        """Append this engine's dispatch chain to a shared recorder (Phase G batching)."""
         if self.s_in is not None:
             recorder.dispatch(self.fwht.pipeline, self.dset_in, 1)
             recorder.barrier()

@@ -53,7 +53,7 @@ class VulkanLMHeadStaged:
                 from runtime_vulkan.integration import VulkanDenseLinear
                 self.dense_impl = VulkanDenseLinear(ctx, obj)
                 break
-        # Fase G: one persistent engine per packed bucket (weights uploaded
+        # Phase G: one persistent engine per packed bucket (weights uploaded
         # once at construction) instead of re-staging every block per token.
         # Total staged head codes on the real checkpoint are ~0.46 GiB.
         self.bucket_impls = {}

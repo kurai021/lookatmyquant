@@ -92,7 +92,7 @@ class VulkanContext:
         self.lib.vkGetDeviceQueue(self.device, self.queue_family, 0, C.byref(self.queue))
         self._select_memory_type()
         self._objects: list[tuple[str, object]] = []
-        # Fase J §5/§6: one host lock for queue + command/descriptor pool ops,
+        # Phase J §5/§6: one host lock for queue + command/descriptor pool ops,
         # resource counters for diagnostics, and a context-local pipeline cache
         # keyed by (shader digest, binding count, local size).
         self._lock = threading.RLock()
@@ -182,7 +182,7 @@ class VulkanContext:
         candidates = [t for t in self.memory_types if (t["flags"] & 0x7) == 0x7]
         self.memory_type = (candidates[0] if candidates else
                             next(t for t in self.memory_types if t["flags"] & 0x2))["index"]
-        # Fase J §1: host-coherency of the selected type decides whether
+        # Phase J §1: host-coherency of the selected type decides whether
         # flush/invalidate range calls are required around host accesses.
         _chosen = next(t for t in self.memory_types if t["index"] == self.memory_type)
         self._host_coherent = bool(_chosen["flags"] & 0x4)
@@ -217,7 +217,7 @@ class VulkanContext:
         return obj
 
     def write_buffer(self, obj, data):
-        # Fase J: contiguous ndarrays are copied straight from their buffer
+        # Phase J: contiguous ndarrays are copied straight from their buffer
         # (no intermediate bytes copy); other inputs keep the bytes path.
         src = None
         nbytes = None
@@ -302,7 +302,7 @@ class VulkanContext:
             self._vk["unmap"](self.device, obj["memory"])
         else:
             # Remember large mappings: Borealis permits one mapping per
-            # allocation, so re-mapping on the next read fails (Fase J).
+            # allocation, so re-mapping on the next read fails (Phase J).
             obj["mapped"] = mapped.value
             obj["mapped_size"] = obj["alloc_size"]
             self._mapped_registry[mapped.value] = obj
@@ -310,7 +310,7 @@ class VulkanContext:
 
     # ------------------------------------------------------------------ pipelines
     def create_pipeline(self, spv: bytes, binding_count: int, local_size_x: int = 64):
-        # Fase J §6: context-local reuse for identical shader+configuration.
+        # Phase J §6: context-local reuse for identical shader+configuration.
         key = (hashlib.sha1(bytes(spv)).digest(), binding_count, int(local_size_x))
         with self._lock:
             cached = self._pipeline_cache.get(key)
@@ -464,7 +464,7 @@ class VulkanContext:
             self._vk["bind_sets"](self._cmd, 1, pipeline["layout"], 0, 1,
                                   C.cast(sets, C.POINTER(VOIDP)), 0, None)
             self._vk["dispatch"](self._cmd, groups_x, groups_y, groups_z)
-            self._barrier_cmd(self._cmd)  # shader writes -> host reads (Fase J §1)
+            self._barrier_cmd(self._cmd)  # shader writes -> host reads (Phase J §1)
             _check(self._vk["end_cmd"](self._cmd), "vkEndCommandBuffer")
             self._cmd_ended = True
         self._submit_cmd(self._cmd, wait=True)

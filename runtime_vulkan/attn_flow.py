@@ -1,6 +1,6 @@
 """Bridge the real Qwen4 attention call to the resident Vulkan QSA engine.
 
-Fase J: attention consumes the persistent Vulkan KV cache directly (no
+Phase J: attention consumes the persistent Vulkan KV cache directly (no
 full-cache CPU readback, no per-call K/V re-upload), cache/layer resolution
 is by buffer identity (not first-registered-cache), explicit positions are
 mirrored exactly, and unsupported configurations (ring/host/zv modes other
@@ -43,7 +43,7 @@ def install_attention_bridge(ctx):
         out = _ORIG_WRITE_KV(self, layer_idx, k, v, start_pos, pos)
         vc = _CACHE_MAP.get(id(self))
         if vc is not None:
-            # Fase J §7: mirror the exact positions the CPU cache used.
+            # Phase J §7: mirror the exact positions the CPU cache used.
             if pos is None:
                 positions = torch.arange(start_pos, start_pos + k.shape[2]).numpy()
             else:

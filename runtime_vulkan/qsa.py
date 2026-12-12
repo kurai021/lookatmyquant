@@ -1,6 +1,6 @@
 """Vulkan QSA group ranking (bit-exact tie handling vs CPU reference).
 
-Fase J §2: the used-group set is a per-query SSBO bitset (binding 5) instead
+Phase J §2: the used-group set is a per-query SSBO bitset (binding 5) instead
 of a fixed-size local array, so any group count G works. Scratch buffers are
 persistent and grow-only; the returned IDs API is unchanged for tests/fallback.
 """
