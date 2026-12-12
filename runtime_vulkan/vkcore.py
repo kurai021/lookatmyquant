@@ -13,6 +13,16 @@ from typing import Sequence
 
 U32, U64, VOIDP = C.c_uint32, C.c_uint64, C.c_void_p
 
+# VkAccessFlagBits / VkPipelineStageFlagBits used by host-visibility barriers.
+VK_ACCESS_SHADER_READ = 0x20
+VK_ACCESS_SHADER_WRITE = 0x40
+VK_ACCESS_HOST_READ = 0x2000
+VK_ACCESS_HOST_WRITE = 0x4000
+VK_PIPELINE_STAGE_HOST = 0x4000
+VK_PIPELINE_STAGE_COMPUTE = 0x800
+VK_WHOLE_SIZE = 0xFFFFFFFFFFFFFFFF
+VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE = 6
+
 
 def _S(name, fields):
     return type(name, (C.Structure,), {"_fields_": fields})
@@ -240,24 +250,27 @@ class VulkanContext:
             self._mapped_registry[mapped.value] = obj
         return obj
 
-    def _mapped_range(self, obj, offset: int, size: int):
+    def _mapped_range(self, obj):
+        # Whole-allocation range at offset 0: offset 0 is always aligned to
+        # nonCoherentAtomSize and VK_WHOLE_SIZE reaches the allocation end,
+        # satisfying the alignment rule without querying the limit.
         MRG = _S("MRG", [("sType", U32), ("pNext", VOIDP), ("memory", VOIDP),
                          ("offset", U64), ("size", U64)])
-        r = MRG(); r.sType = 5; r.memory = obj["memory"]; r.offset = offset; r.size = size
+        r = MRG(); r.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE
+        r.memory = obj["memory"]; r.offset = 0; r.size = VK_WHOLE_SIZE
         return r
 
-    def _flush_range(self, obj, offset: int, size: int):
+    def _flush_range(self, obj, offset: int = 0, size: int | None = None):
         if self._host_coherent:
             return
-        r = self._mapped_range(obj, offset, size)
+        r = self._mapped_range(obj)
         _check(self._vk["flush_mem"](self.device, 1, C.byref(r)), "vkFlushMappedMemoryRanges")
 
     def invalidate_obj(self, obj, size: int | None = None):
         """Make GPU writes visible to host reads on non-coherent memory (no-op if coherent)."""
         if self._host_coherent:
             return
-        n = obj["size"] if size is None else size
-        r = self._mapped_range(obj, 0, n)
+        r = self._mapped_range(obj)
         _check(self._vk["invalidate_mem"](self.device, 1, C.byref(r)), "vkInvalidateMappedMemoryRanges")
 
     def read_buffer(self, obj, size=None):
@@ -456,8 +469,12 @@ class VulkanContext:
         """Compute barrier whose destination includes HOST (shader writes -> host reads)."""
         MB = _S("MB", [("sType", U32), ("pNext", VOIDP),
                        ("srcAccessMask", U32), ("dstAccessMask", U32)])
-        mb = MB(); mb.sType = 46; mb.srcAccessMask = 0x40; mb.dstAccessMask = 0x20 | 0x40 | 0x4000
-        self._vk["barrier"](cmd, 0x800, 0x800 | 0x4000, 0, 1, C.byref(mb), 0, None, 0, None)
+        mb = MB(); mb.sType = 46
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ | VK_ACCESS_SHADER_WRITE | VK_ACCESS_HOST_READ
+        self._vk["barrier"](cmd, VK_PIPELINE_STAGE_COMPUTE,
+                            VK_PIPELINE_STAGE_COMPUTE | VK_PIPELINE_STAGE_HOST,
+                            0, 1, C.byref(mb), 0, None, 0, None)
 
     def write_mapped(self, ptr: int, data, size: int | None = None):
         if isinstance(data, memoryview):

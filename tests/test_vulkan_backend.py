@@ -170,6 +170,32 @@ def test_read_buffer_large_repeated(ctx):
     assert np.array_equal(second, data)
 
 
+def test_noncoherent_flush_invalidate_path(ctx):
+    """Audit follow-up: HOST_READ mask, MAPPED_MEMORY_RANGE sType, whole-size ranges.
+
+    Forces the non-coherent branch on this (coherent) host so the real
+    vkFlush/vkInvalidate calls with the corrected structures are exercised.
+    """
+    from runtime_vulkan.vkcore import (VK_ACCESS_HOST_READ, VK_ACCESS_HOST_WRITE,
+                                       VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, VK_WHOLE_SIZE)
+    assert VK_ACCESS_HOST_READ == 0x2000
+    assert VK_ACCESS_HOST_WRITE == 0x4000
+    assert VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE == 6
+    data = np.arange(1024, dtype=np.uint32)
+    buf = ctx.create_buffer(size=data.nbytes, usage=0x20 | 0x2 | 0x4)
+    r = ctx._mapped_range(buf)
+    assert r.sType == 6 and r.offset == 0 and r.size == VK_WHOLE_SIZE
+    saved = ctx._host_coherent
+    try:
+        ctx._host_coherent = False
+        ctx.write_buffer(buf, data)
+        ctx.invalidate_obj(buf)
+        got = np.frombuffer(ctx.read_buffer(buf), np.uint32)
+        assert np.array_equal(got, data)
+    finally:
+        ctx._host_coherent = saved
+
+
 def test_command_recorder_reuse_10000(ctx):
     """Fase J §5: reset/re-record/submit one recorder 10000 times without error."""
     from runtime_vulkan import PersistentPackedLinear
