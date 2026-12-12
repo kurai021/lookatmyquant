@@ -208,7 +208,8 @@ class VulkanContext:
         mem = VOIDP()
         _check(self._vk["alloc_mem"](self.device, C.byref(ai), None, C.byref(mem)), "vkAllocateMemory")
         _check(self._vk["bind_mem"](self.device, buf, mem, 0), "vkBindBufferMemory")
-        obj = {"buffer": buf, "memory": mem, "size": n, "alignment": mr.alignment, "mapped": None}
+        obj = {"buffer": buf, "memory": mem, "size": n, "alignment": mr.alignment,
+               "mapped": None, "alloc_size": int(mr.size), "mapped_size": 0}
         self._objects.append(("buffer", obj))
         self._count("buffers")
         if data is not None:
@@ -237,23 +238,39 @@ class VulkanContext:
         if obj.get("mapped") is not None:
             mapped = C.c_void_p(obj["mapped"])
         else:
-            mapped = VOIDP()
-            _check(self._vk["map"](self.device, obj["memory"], 0, obj["size"], 0, C.byref(mapped)), "vkMapMemory")
+            mapped = self._map_whole(obj)
         C.memmove(mapped, src, nbytes)
         if not self._host_coherent:
             self._flush_range(obj, 0, nbytes)
         # Do not unmap large allocations: Borealis segfaults on vkUnmapMemory for big mappings.
         if obj["size"] <= (1 << 20):
             self._vk["unmap"](self.device, obj["memory"])
+            obj["mapped_size"] = 0
         else:
             obj["mapped"] = mapped.value
+            obj["mapped_size"] = obj["alloc_size"]
             self._mapped_registry[mapped.value] = obj
         return obj
 
+    def _map_whole(self, obj):
+        """Map the entire allocation from offset 0 (VK_WHOLE_SIZE).
+
+        Every mapping in this runtime starts at offset 0, so mapping the
+        whole allocation keeps flush/invalidate ranges (also whole-size
+        from offset 0) exactly within the mapped range and reaching the
+        allocation end, satisfying nonCoherentAtomSize alignment.
+        """
+        mapped = VOIDP()
+        _check(self._vk["map"](self.device, obj["memory"], 0, VK_WHOLE_SIZE, 0,
+                               C.byref(mapped)), "vkMapMemory")
+        return mapped
+
     def _mapped_range(self, obj):
         # Whole-allocation range at offset 0: offset 0 is always aligned to
-        # nonCoherentAtomSize and VK_WHOLE_SIZE reaches the allocation end,
-        # satisfying the alignment rule without querying the limit.
+        # nonCoherentAtomSize and VK_WHOLE_SIZE reaches the end of the
+        # current mapping, which _map_whole makes the whole allocation
+        # (mapped_size == alloc_size whenever mapped), satisfying the
+        # alignment rule without querying the limit.
         MRG = _S("MRG", [("sType", U32), ("pNext", VOIDP), ("memory", VOIDP),
                          ("offset", U64), ("size", U64)])
         r = MRG(); r.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE
@@ -278,8 +295,7 @@ class VulkanContext:
         if obj.get("mapped") is not None:
             self.invalidate_obj(obj, n)
             return C.string_at(C.c_void_p(obj["mapped"]), n)
-        mapped = VOIDP()
-        _check(self._vk["map"](self.device, obj["memory"], 0, n, 0, C.byref(mapped)), "vkMapMemory(read)")
+        mapped = self._map_whole(obj)
         self.invalidate_obj(obj, n)
         out = C.string_at(mapped, n)
         if n <= (1 << 20):
@@ -288,6 +304,8 @@ class VulkanContext:
             # Remember large mappings: Borealis permits one mapping per
             # allocation, so re-mapping on the next read fails (Fase J).
             obj["mapped"] = mapped.value
+            obj["mapped_size"] = obj["alloc_size"]
+            self._mapped_registry[mapped.value] = obj
         return out
 
     # ------------------------------------------------------------------ pipelines
@@ -458,10 +476,9 @@ class VulkanContext:
             return obj["mapped"]
         if obj["size"] > (1 << 20):
             raise ValueError("persistent mapping limited to buffers <= 1 MiB")
-        mapped = VOIDP()
-        _check(self._vk["map"](self.device, obj["memory"], 0, obj["size"], 0, C.byref(mapped)),
-               "vkMapMemory(persistent)")
+        mapped = self._map_whole(obj)
         obj["mapped"] = mapped.value
+        obj["mapped_size"] = obj["alloc_size"]
         self._mapped_registry[mapped.value] = obj
         return obj["mapped"]
 

@@ -196,6 +196,21 @@ def test_noncoherent_flush_invalidate_path(ctx):
         ctx._host_coherent = saved
 
 
+def test_mapping_covers_allocation(ctx):
+    """Audit follow-up: mapped range == allocation range for flush/invalidate."""
+    data = np.arange(1 << 19, dtype=np.uint32)  # 2 MiB: stays mapped (Borealis rule)
+    buf = ctx.create_buffer(data=data, usage=0x20 | 0x2 | 0x4)
+    assert buf["alloc_size"] >= buf["size"]
+    # create_buffer mapped+unmapped the small-write path or kept it mapped;
+    # force a fresh whole mapping through read_buffer and check coverage.
+    got = np.frombuffer(ctx.read_buffer(buf), np.uint32)
+    assert np.array_equal(got, data)
+    assert buf["mapped"] is not None
+    assert buf["mapped_size"] == buf["alloc_size"] >= buf["size"]
+    r = ctx._mapped_range(buf)
+    assert r.offset == 0 and r.size == 0xFFFFFFFFFFFFFFFF
+
+
 def test_command_recorder_reuse_10000(ctx):
     """Fase J §5: reset/re-record/submit one recorder 10000 times without error."""
     from runtime_vulkan import PersistentPackedLinear
